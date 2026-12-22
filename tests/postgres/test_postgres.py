@@ -7,9 +7,11 @@ and tox's postgres environment fails without it, so none of it is ever skipped. 
 alone, not under xdist: some tests pause the shared standby's replay.
 """
 
+import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -1024,3 +1026,479 @@ def test_the_report_validates_against_its_schema(repo, pgdb):
     jsonschema.validate(first.report, schema)
     assert first.report["counts"]["observations_stored"] == len(EVERY)
     assert routing(first)["identity"] == pgdb.identity
+
+
+# ------------------------------------------------------------------------------------------
+# C6: administration on PostgreSQL, and the import of a SQLite database
+# ------------------------------------------------------------------------------------------
+
+DAYS = 24 * 3600.0
+RECORD_TABLES = (
+    "environment",
+    "dep_fp",
+    "observation",
+    "observation_dep",
+    "fp_match",
+    "collection_snapshot",
+)
+
+
+def admin(*args, env=None):
+    return subprocess.run(
+        [PYTHON, "-m", "testmon.admin", *map(str, args)],
+        env=clean_env(env),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=600,
+    )
+
+
+def sqlite_history(path, seed, monkeypatch, steps=32, sessions=False):
+    """A SQLite database of generated history over 150 days (old enough for gc to have
+    work): three environments, batches of observations with failures, selections that
+    record memo rows and supersede, collection snapshots. Returns (env ids, trees)."""
+    rng = random.Random(seed)
+    start = time.time() - 150 * DAYS
+    database = dbmod.DB(str(path))
+    files = [f"f{i}.py" for i in range(6)]
+    trees = []
+    try:
+        envs = [
+            database.fetch_or_create_environment(f"env{i}", "pkgs", "3.12")[0]
+            for i in range(3)
+        ]
+        for step in range(steps):
+            monkeypatch.setattr(
+                dbmod, "_clock", lambda step=step: start + step * 4.6 * DAYS
+            )
+            env_id = rng.choice(envs)
+            batch = []
+            for test in rng.sample(range(25), 8):
+                deps = [
+                    dep(
+                        name,
+                        (rng.randint(0, 2), rng.randint(0, 2)),
+                        [rng.randint(0, 1)],
+                    )
+                    for name in rng.sample(files, rng.randint(1, 3))
+                ]
+                batch.append(observation(f"t{test}", deps, failed=rng.random() < 0.3))
+            supersede = None
+            if step % 4 == 3:
+                current = {
+                    name: (rng.randint(0, 2), rng.randint(0, 2)) for name in files
+                }
+                trees.append(current)
+                result = selection.compute_selection(database, env_id, tree(current))
+                database.record_selection_side_effects(
+                    result.new_memo, result.used_observation_ids
+                )
+                supersede = result.valid_failing or None
+            database.record_observations(env_id, batch, supersede=supersede)
+            database.record_collection_snapshots(
+                env_id,
+                [
+                    (
+                        f"tests/t{rng.randint(0, 3)}.py",
+                        f"ctx{rng.randint(0, 1)}",
+                        [f"t{k}" for k in rng.sample(range(25), 4)],
+                    )
+                ],
+            )
+            if sessions:
+                session = database.start_session(env_id, True, True)
+                database.finish_session(session, n_collected=8)
+                database.increment_attributes({"time_saved": 1.5}, exec_id=env_id)
+    finally:
+        monkeypatch.setattr(dbmod, "_clock", time.time)
+        database.close()
+    return envs, trees
+
+
+def _normal(value):
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    return value
+
+
+def _sorted(rows):
+    return sorted((tuple(_normal(v) for v in row) for row in rows), key=repr)
+
+
+def sqlite_records(path):
+    """({table: rows}, {table: columns}): every column of the SQLite schema, read by the
+    test itself."""
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        records, columns = {}, {}
+        for table in RECORD_TABLES:
+            cursor = con.execute(f"SELECT * FROM {table}")
+            columns[table] = [column[0] for column in cursor.description]
+            records[table] = _sorted(cursor.fetchall())
+        return records, columns
+    finally:
+        con.close()
+
+
+def record_columns(tmp_path):
+    """The record tables' columns, from an empty database of this fork."""
+    path = tmp_path / "columns.sqlite"
+    dbmod.DB(str(path)).close()
+    return sqlite_records(path)[1]
+
+
+def pg_records(test_db, columns):
+    return {
+        table: _sorted(test_db.sql(f"SELECT {', '.join(columns[table])} FROM {table}"))
+        for table in RECORD_TABLES
+    }
+
+
+def digests(records):
+    return {
+        table: (len(rows), hashlib.sha256(repr(rows).encode()).hexdigest())
+        for table, rows in records.items()
+    }
+
+
+def schema_shape(test_db):
+    """The keys, foreign keys and indexes of the testmon schema."""
+    return sorted(
+        test_db.sql(
+            "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid) "
+            "FROM pg_constraint WHERE connamespace = 'testmon'::regnamespace"
+        )
+        + test_db.sql(
+            "SELECT tablename, indexname, indexdef FROM pg_indexes "
+            "WHERE schemaname = 'testmon'"
+        )
+    )
+
+
+def target_state(test_db, columns):
+    """Everything an import may change: the records, sessions, metadata, keys."""
+    return (
+        digests(pg_records(test_db, columns)),
+        test_db.sql("SELECT count(*) FROM session")[0][0],
+        sorted(test_db.sql("SELECT key, value::text FROM metadata")),
+        schema_shape(test_db),
+    )
+
+
+def imported(test_db, source, *extra, env=None):
+    result = admin(
+        "--db", test_db.locator, "--json", "import-sqlite", source, *extra, env=env
+    )
+    test_db.wait_replayed()
+    return result
+
+
+def test_an_import_copies_every_record_exactly(tmp_path, pgdb, monkeypatch):
+    source = tmp_path / "source.sqlite"
+    sqlite_history(source, 1, monkeypatch, sessions=True)
+    before = source.read_bytes()
+    shape = schema_shape(pgdb)
+    result = imported(pgdb, source)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert schema_shape(pgdb) == shape  # keys and indexes rebuilt as init made them
+    records, columns = sqlite_records(source)
+    assert all(records[table] for table in RECORD_TABLES)  # every table has rows
+    assert digests(pg_records(pgdb, columns)) == digests(records)
+    data = json.loads(result.stdout)
+    assert data["rows"] == {table: len(rows) for table, rows in records.items()}
+    assert data["seconds"] > 0
+    for table in RECORD_TABLES:  # each table's rows and time, as the import goes
+        assert re.search(rf"{table}: \d+ rows in [\d.]+ s", result.stderr), (
+            result.stderr
+        )
+    # sessions and counters are not copied
+    con = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    try:
+        assert con.execute("SELECT count(*) FROM session").fetchone()[0] > 0
+        counters = "SELECT count(*) FROM metadata WHERE key LIKE ?"
+        assert con.execute(counters, ("%:time_saved",)).fetchone()[0] > 0
+    finally:
+        con.close()
+    assert pgdb.sql("SELECT count(*) FROM session") == [(0,)]
+    assert pgdb.sql(counters.replace("?", "%s"), ("%:time_saved",)) == [(0,)]
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("seed", [2, 3, 4])
+def test_selection_decides_alike_on_the_source_and_the_imported_target(
+    tmp_path, cluster, monkeypatch, seed
+):
+    source = tmp_path / "source.sqlite"
+    envs, trees = sqlite_history(source, seed, monkeypatch)
+    test_db = cluster.new_database()
+    assert imported(test_db, source).returncode == 0
+    rng = random.Random(seed)
+    trees.append({f"f{i}.py": (rng.randint(0, 2), rng.randint(0, 2)) for i in range(6)})
+    trees.append({f"f{i}.py": None if i == 0 else (0, 0) for i in range(6)})
+    sqlite_db = dbmod.DB(str(source), readonly=True)
+    pg_db = test_db.open(readonly=True)
+    try:
+        for env_id in envs:
+            for current in trees:
+                outcomes = []
+                for storage in (sqlite_db, pg_db):
+                    result = storage.run_selection(
+                        lambda storage=storage, env_id=env_id, current=current: (
+                            selection.compute_selection(storage, env_id, tree(current))
+                        )
+                    )
+                    outcomes.append(
+                        (
+                            {
+                                n: (d.deselect, d.reason)
+                                for n, d in result.decisions.items()
+                            },
+                            sorted(result.used_observation_ids),
+                            sorted(result.new_memo),
+                            {k: sorted(v) for k, v in result.valid_failing.items()},
+                        )
+                    )
+                assert outcomes[0] == outcomes[1], (env_id, current)
+                assert outcomes[0][0], "the history decides something"
+    finally:
+        sqlite_db.close()
+        pg_db.close()
+
+
+def test_writes_after_an_import_collide_with_no_imported_id(
+    tmp_path, pgdb, monkeypatch
+):
+    source = tmp_path / "source.sqlite"
+    envs, _ = sqlite_history(source, 5, monkeypatch)
+    assert imported(pgdb, source).returncode == 0
+    records, _ = sqlite_records(source)
+    top = {
+        table: max(row[0] for row in records[table])
+        for table in ("environment", "dep_fp", "observation")
+    }
+    with pgdb.open() as storage:
+        new_env, _ = storage.fetch_or_create_environment("after-import", "pkgs", "3.12")
+        for env_id in (envs[0], new_env):
+            storage.record_observations(
+                env_id,
+                [
+                    observation(
+                        "t-new", [dep("new.py", (7, 7), [0]), dep("f0.py", (9,), [0])]
+                    )
+                ],
+            )
+        assert storage.start_session(new_env, True, True) == 1
+        assert storage.integrity_check() == ["ok"]
+    assert new_env > top["environment"]
+    new_obs = pgdb.sql("SELECT id FROM observation WHERE test_name = 't-new'")
+    assert len(new_obs) == 2 and min(row[0] for row in new_obs) > top["observation"]
+    new_fps = pgdb.sql("SELECT id FROM dep_fp WHERE filename = 'new.py'")
+    assert new_fps and new_fps[0][0] > top["dep_fp"]
+
+
+def test_a_second_import_is_refused_without_replace_and_equals_a_first_with_it(
+    tmp_path, pgdb, monkeypatch
+):
+    source = tmp_path / "source.sqlite"
+    envs, _ = sqlite_history(source, 6, monkeypatch)
+    assert imported(pgdb, source).returncode == 0
+    _, columns = sqlite_records(source)
+    first = target_state(pgdb, columns)
+    # the database is used after the import: records, a session, counters
+    with pgdb.open() as storage:
+        storage.record_observations(
+            envs[1], [observation("later", [dep("f1.py", (5,), [0])])]
+        )
+        storage.start_session(envs[1], True, True)
+        storage.increment_attributes({"time_saved": 2.0}, exec_id=envs[1])
+    pgdb.wait_replayed()
+    used = target_state(pgdb, columns)
+    assert used != first
+
+    refused = imported(pgdb, source)
+    assert refused.returncode == 2 and "not_empty" in refused.stderr, refused.stderr
+    assert "--replace" in refused.stderr
+    assert target_state(pgdb, columns) == used  # changed nothing
+
+    replaced = imported(pgdb, source, "--replace")
+    assert replaced.returncode == 0, replaced.stderr
+    warning = replaced.stderr.index("only while no test run uses")
+    assert warning < replaced.stderr.index("environment: ")  # before it starts
+    assert target_state(pgdb, columns) == first
+    with pgdb.open() as storage:  # the id generators moved past the ids again
+        env_id, _ = storage.fetch_or_create_environment("after-replace", "pkgs", "3.12")
+        storage.record_observations(
+            env_id, [observation("t", [dep("z.py", (1,), [0])])]
+        )
+    assert env_id > max(envs)
+
+
+def _older_schema(path):
+    dbmod.DB(str(path)).close()
+    con = sqlite3.connect(str(path))
+    con.execute(f"PRAGMA user_version = {dbmod.DATA_VERSION - 1}")
+    con.close()
+
+
+def _upstream_file(path):
+    con = sqlite3.connect(str(path))
+    con.execute("CREATE TABLE metadata (dataid TEXT PRIMARY KEY, data TEXT)")
+    con.commit()
+    con.close()
+
+
+@pytest.mark.parametrize(
+    "kind, reason",
+    [
+        ("upstream", "foreign_db"),
+        ("not_sqlite", "corrupt"),
+        ("older_schema", "incompatible_schema"),
+    ],
+)
+def test_a_foreign_file_or_an_older_schema_is_refused_and_left_unchanged(
+    tmp_path, pgdb, kind, reason
+):
+    columns = record_columns(tmp_path)
+    source = tmp_path / f"{kind}.sqlite"
+    if kind == "upstream":
+        _upstream_file(source)
+    elif kind == "not_sqlite":
+        source.write_bytes(b"not a database at all " * 300)
+    else:
+        _older_schema(source)
+    before = source.read_bytes()
+    state = target_state(pgdb, columns)
+    result = imported(pgdb, source)
+    assert result.returncode == 2 and reason in result.stderr, result.stderr
+    assert source.read_bytes() == before
+    assert target_state(pgdb, columns) == state
+
+
+@pytest.mark.parametrize(
+    "fault, replace",
+    [("import_observation_dep:raise", False), ("import_fp_match:exit", True)],
+)
+def test_an_interrupted_import_leaves_the_target_as_it_was(
+    tmp_path, pgdb, monkeypatch, fault, replace
+):
+    source = tmp_path / "source.sqlite"
+    sqlite_history(source, 7, monkeypatch)
+    _, columns = sqlite_records(source)
+    if replace:  # over an earlier import of other records
+        other = tmp_path / "other.sqlite"
+        sqlite_history(other, 8, monkeypatch, steps=12)
+        assert imported(pgdb, other).returncode == 0
+    before = target_state(pgdb, columns)
+    extra = ("--replace",) if replace else ()
+    result = imported(pgdb, source, *extra, env={"TESTMON_FAULT_INJECT": fault})
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "observation_dep: " in result.stderr  # it was interrupted mid-way
+    assert target_state(pgdb, columns) == before
+    # nothing is left half-done: the next import works
+    assert imported(pgdb, source, "--replace").returncode == 0
+    assert digests(pg_records(pgdb, columns)) == digests(sqlite_records(source)[0])
+
+
+def test_init_twice_and_on_a_standby(cluster):
+    test_db = cluster.new_database(init=False)
+    for created in (True, False):
+        result = admin("--db", test_db.locator, "--json", "init")
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["created"] is created
+    standby = cluster.new_database(init=False)
+    standby.write.update(host=cluster.standby["host"], port=cluster.standby["port"])
+    standby.publish()
+    result = admin("--db", standby.locator, "init")
+    assert result.returncode == 2 and "read_only" in result.stderr, result.stderr
+    assert standby.sql("SELECT to_regclass('testmon.metadata') IS NULL") == [(True,)]
+
+
+def test_check_passes_on_a_healthy_pair_and_names_each_fault(cluster, relays):
+    def check(test_db):
+        result = admin("--db", test_db.locator, "--json", "check")
+        return result.returncode, json.loads(result.stdout)
+
+    assert check(cluster.new_database()) == (
+        0,
+        {"ok": True, "integrity_check": ["ok"]},
+    )
+    status, data = check(cluster.new_database(init=False))
+    assert status == 1 and not data["ok"] and "missing" in data["error"], data
+
+    unequal = cluster.new_database()
+    other = cluster.new_database()
+    unequal.read["dbname"] = other.name
+    unequal.publish(expect=False)
+    status, data = check(unequal)
+    assert status == 1 and not data["ok"] and "identity" in data["error"], data
+
+    deaf_reader = cluster.new_database()
+    refusing = relays(cluster.standby, "refuse")
+    deaf_reader.read.update(host="127.0.0.1", port=str(refusing.port))
+    deaf_reader.publish()
+    status, data = check(deaf_reader)
+    assert status == 1 and not data["ok"], data
+    assert any("-read does not answer" in line for line in data["integrity_check"])
+
+
+def test_stats_gc_and_explain_agree_with_sqlite(tmp_path, pgdb, monkeypatch):
+    from tests.unit.dbhelpers import source  # pylint: disable=import-outside-toplevel
+
+    path = tmp_path / "source.sqlite"
+    _, trees = sqlite_history(path, 9, monkeypatch)
+    assert imported(pgdb, path).returncode == 0
+    rootdir = tmp_path / "rootdir"
+    rootdir.mkdir()
+    for name, values in trees[-1].items():
+        if name != "f5.py":  # one file missing
+            (rootdir / name).write_text(source(values))
+
+    def both(*args):
+        outputs = []
+        for db in (path, pgdb.locator):
+            result = admin("--db", db, "--rootdir", rootdir, "--json", *args)
+            assert result.returncode in (0, 1), result.stdout + result.stderr
+            outputs.append((result.returncode, json.loads(result.stdout)))
+        pgdb.wait_replayed()
+        return outputs
+
+    def counts(output):
+        return {k: v for k, v in output[1]["counts"].items() if k != "session"}
+
+    sqlite_stats, pg_stats = both("stats")
+    assert counts(sqlite_stats) == counts(pg_stats)
+    assert pg_stats[1]["path"] == pgdb.locator and pg_stats[1]["bytes"] == {}
+    for name in ("t0", "t3", "t11", "t24", "no-such-test"):
+        sqlite_explained, pg_explained = both("explain", name)
+        assert sqlite_explained == pg_explained, name
+    sqlite_gc, pg_gc = both("gc")
+    assert sqlite_gc == pg_gc
+    assert sqlite_gc[1]["expired_observations"], sqlite_gc
+    sqlite_stats, pg_stats = both("stats")
+    assert counts(sqlite_stats) == counts(pg_stats)
+    sqlite_gc, pg_gc = both("gc", "--aggressive")
+    assert sqlite_gc == pg_gc
+
+
+def test_the_file_commands_refuse_a_service_before_touching_any_file(tmp_path, pgdb):
+    dest = tmp_path / "backup.sqlite"
+    src = tmp_path / "does-not-exist.sqlite"
+    for locator in (pgdb.locator, "pg-service:no-such-service"):
+        for command in (["checkpoint"], ["backup", dest], ["restore", src]):
+            result = admin("--db", locator, *command)
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert "pg_dump" in result.stderr and command[0] in result.stderr, (
+                result.stderr
+            )
+    assert list(tmp_path.iterdir()) == []
+    sqlite_target = tmp_path / "target.sqlite"
+    result = admin("--db", sqlite_target, "import-sqlite", src)
+    assert result.returncode == 2 and "PostgreSQL" in result.stderr, result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_migrate_through_the_interface(pgdb):
+    result = admin("--db", pgdb.locator, "--json", "migrate")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"applied": []}

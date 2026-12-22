@@ -1,4 +1,5 @@
-"""L4: long-running database lifecycle: GC racing writers, backups under load, growth."""
+"""L4: long-running database lifecycle: GC racing writers, backups under load, growth,
+explain (the last two on both backends)."""
 
 import json
 import subprocess
@@ -11,12 +12,12 @@ from tests.shared.fixtures import assert_consistent, python, query
 from tests.shared.helpers import ALL_SAMPLE_TESTS, GitRepo, assert_ran, run_pytest
 from tests.shared.test_scenarios import ADD, ADD_CHANGED, MUL_CHANGED
 
-pytestmark = [
-    linux_only,
-    pytest.mark.sqlite_only(
-        reason="the file's lifecycle: backups, checkpoints, VACUUM (PostgreSQL: step 4)"
-    ),
-]
+pytestmark = [linux_only]
+# the SQLite file's own lifecycle; PostgreSQL's administration and import are tested in
+# tests/postgres/test_postgres.py
+file_lifecycle = pytest.mark.sqlite_only(
+    reason="the SQLite file's lifecycle: db.DB racing gc, backup, restore"
+)
 
 
 def admin(*args):
@@ -66,6 +67,7 @@ COLLECTOR = """
 """
 
 
+@file_lifecycle
 def test_gc_racing_a_writer_loses_nothing_recent(tmp_path, shared_db):
     GitRepo.init(tmp_path / "repo")
     writer = python(WRITER, shared_db, 8, wait=False)
@@ -82,6 +84,7 @@ def test_gc_racing_a_writer_loses_nothing_recent(tmp_path, shared_db):
     assert_consistent(shared_db)
 
 
+@file_lifecycle
 def test_backup_under_load_and_restore(tmp_path, shared_db):
     repo = GitRepo.init(tmp_path / "repo")
     assert_ran(run_pytest(repo.path, shared_db), ALL_SAMPLE_TESTS)
@@ -108,6 +111,7 @@ def test_backup_under_load_and_restore(tmp_path, shared_db):
     assert restored.deselected == original.deselected
 
 
+@file_lifecycle
 def test_restore_over_a_corrupt_file_needs_force(tmp_path, shared_db):
     repo = GitRepo.init(tmp_path / "repo")
     assert_ran(run_pytest(repo.path, shared_db), ALL_SAMPLE_TESTS)
