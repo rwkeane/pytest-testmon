@@ -13,6 +13,10 @@ they still match the source, regardless of branch, commit or path. See
 [docs/shared-db.md](docs/shared-db.md) for setup (one line in conftest.py or the pytest config, plus `testmon-admin init`), behaviour, reports and
 maintenance. `--tmnet` is not supported.
 
+The database can also be PostgreSQL, shared by several machines: a main server and a
+read-only copy on each machine (install `pytest-testmon[postgres]`, set
+`shared_db = "pg-service:NAME"`). See [docs/shared-postgres.md](docs/shared-postgres.md).
+
 ## Quickstart
 
     pip install pytest-testmon

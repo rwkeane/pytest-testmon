@@ -5,6 +5,14 @@ SQLite database. A test's dependency information is collected once and reused wh
 still matches the source, whatever the branch, commit or filesystem path. Nothing needs to be
 synced, downloaded, committed or managed by hand.
 
+To share one database between machines, use PostgreSQL: a main server and a read-only copy
+on each machine, named by `shared_db = "pg-service:NAME"`. Selection, the settings, the
+report and most admin commands work as this page describes; the SQLite file commands
+(`checkpoint`, `backup`, `restore`) do not apply. [shared-postgres.md](shared-postgres.md)
+covers its client files, the
+`standby_max_age` setting, what a run does when a server is down, the import of a SQLite
+database, and its limits.
+
 ## Setup (once per project)
 
 Configure the location once, in the project. No command-line flag is needed. Either put it in

@@ -41,3 +41,22 @@ jobs:
     - run: uv sync --locked
     # tox-gh-actions picks the envs for this interpreter from [gh-actions] in tox.ini
     - run: uv run tox
+
+  # PostgreSQL: a disposable main and streaming standby in docker (tests/postgres/servers.py),
+  # found by the tests only through PGSERVICEFILE (docs/shared-postgres.md)
+  postgres:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - uses: astral-sh/setup-uv@v6
+      with:
+        enable-cache: true
+    - run: uv sync --locked
+    - run: python tests/postgres/servers.py start --dir "$RUNNER_TEMP/testmon-pg" --name tmpg-ci
+    # -e names the env, so tox-gh-actions leaves the envlist alone
+    - run: PGSERVICEFILE="$RUNNER_TEMP/testmon-pg/pg_service.conf" uv run tox -e postgres-py311
+    - if: always()
+      run: python tests/postgres/servers.py stop --dir "$RUNNER_TEMP/testmon-pg" --name tmpg-ci
