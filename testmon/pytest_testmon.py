@@ -553,7 +553,9 @@ def routing_lines(routing):
     lines = []
     if not routing["main_reachable"]:
         if routing["unknown_environment"]:
-            reads = "the local copy does not know this environment: no test is deselected"
+            reads = (
+                "the local copy does not know this environment: no test is deselected"
+            )
         elif routing["selected_alone"]:
             age = routing["standby_age"] or 0
             reads = (
@@ -943,7 +945,9 @@ class TestmonSelect:
             return
 
         try:
-            stats = self.testmon_data.fetch_saving_stats(self.config.testmon_config.select)
+            stats = self.testmon_data.fetch_saving_stats(
+                self.config.testmon_config.select
+            )
         except db.DbError:
             return  # a reporting read never changes the run
         (

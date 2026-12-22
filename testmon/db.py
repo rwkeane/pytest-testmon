@@ -84,7 +84,9 @@ class TestmonDbException(Exception):
 
 # DbError.kind: how the caller must treat the failure (None: as the reason_code says, the
 # SQLite backend's behaviour).
-CONFIGURATION = "configuration"  # stop before any test (exit 4), whatever the fallback policy
+CONFIGURATION = (
+    "configuration"  # stop before any test (exit 4), whatever the fallback policy
+)
 TRANSIENT = "transient"  # passes with time: the fallback policy decides
 
 # Stable reason codes. SQLite: missing, open_failed, permission, corrupt,

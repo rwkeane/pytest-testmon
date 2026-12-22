@@ -592,7 +592,9 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                 git_head=git_current_head(self.rootdir or None),
             )
         except db.DbError as exc:
-            self.warn_write_failure(f"testmon: could not record the session ({exc})", exc)
+            self.warn_write_failure(
+                f"testmon: could not record the session ({exc})", exc
+            )
 
     def finish_session(self, stats, select, status="finished", gc_policy=None):
         """Store run statistics and do opportunistic maintenance; failures only warn."""

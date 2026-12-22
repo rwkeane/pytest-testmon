@@ -212,7 +212,9 @@ def read_service(name, environ=None):
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise DbError("config", f"cannot read {path}: {exc}", CONFIGURATION) from exc
+            raise DbError(
+                "config", f"cannot read {path}: {exc}", CONFIGURATION
+            ) from exc
         try:
             sections = parse_service_file(text)
         except ValueError as exc:
@@ -247,7 +249,7 @@ _AUTH_PATTERNS = (
     "authentication failed",
     "no password supplied",
     "password is required",
-    "role \"",  # role "x" does not exist
+    'role "',  # role "x" does not exist
     "is not permitted to log in",
 )
 
@@ -343,7 +345,9 @@ def _sever(conn):
     """Make the connection's pending read or write fail now (the deadline passed)."""
     try:
         dup = os.dup(conn.pgconn.socket)
-    except (OSError, ValueError, AttributeError) + ((psycopg.Error,) if psycopg else ()):
+    except (OSError, ValueError, AttributeError) + (
+        (psycopg.Error,) if psycopg else ()
+    ):
         return
     sock = socket.socket(fileno=dup)
     try:
@@ -459,7 +463,9 @@ class _Endpoint:
         self.conn = None
         self.standby = None
         self.identity = None
-        self.schema = None  # {"schema_version", "compat_version", "application"} or None
+        self.schema = (
+            None  # {"schema_version", "compat_version", "application"} or None
+        )
 
     def close(self):
         conn, self.conn = self.conn, None
@@ -558,7 +564,9 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         self.readonly = readonly
         self.timeout = float(timeout)
         hours = (
-            DEFAULT_STANDBY_MAX_AGE_HOURS if standby_max_age is None else standby_max_age
+            DEFAULT_STANDBY_MAX_AGE_HOURS
+            if standby_max_age is None
+            else standby_max_age
         )
         self.standby_max_age = float(hours) * 3600.0
         self.file_created = False
@@ -841,9 +849,9 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         guard = _Guard(conn, PROBE_TIMEOUT)
         try:
             with guard:
-                target = conn.execute("SELECT pg_current_wal_insert_lsn()::text").fetchone()[
-                    0
-                ]
+                target = conn.execute(
+                    "SELECT pg_current_wal_insert_lsn()::text"
+                ).fetchone()[0]
         except psycopg.Error as exc:
             error = classify(exc, guard.fired)
             self._main_lost(error)
@@ -860,9 +868,11 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
                     ).fetchone()
             except psycopg.Error:
                 return False
+            if paused:  # it will not see what the run writes: read the main
+                return False
             if done:
                 return True
-            if paused or time.monotonic() >= deadline:
+            if time.monotonic() >= deadline:
                 return False
             time.sleep(0.05)
 
@@ -877,7 +887,10 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         self._check_schema(reader)
         self._check_expected(reader)
         self._identity = reader.identity
-        self._writes_off = ("unreachable", f"the main is unreachable ({self._main_unreachable})")
+        self._writes_off = (
+            "unreachable",
+            f"the main is unreachable ({self._main_unreachable})",
+        )
         if not reader.standby:
             # the read service reached a main the write service could not: read it
             self._source = "main"
@@ -908,7 +921,9 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         except psycopg.Error as exc:
             raise classify(exc, guard.fired) from exc
         if not replayed_all:
-            why = "holds WAL it has not replayed" if received else "has received nothing"
+            why = (
+                "holds WAL it has not replayed" if received else "has received nothing"
+            )
             raise DbError(
                 "no_reader",
                 f"the main is unreachable and the copy {why}",
@@ -1001,7 +1016,9 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
             self._probe(writer)
             if writer.standby:
                 raise DbError(
-                    "read_only", f"service {writer.service} reaches a standby", CONFIGURATION
+                    "read_only",
+                    f"service {writer.service} reaches a standby",
+                    CONFIGURATION,
                 )
             self._check_schema(writer)
             if writer.identity != self._identity:
@@ -1069,14 +1086,20 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
             except (OSError, ValueError, psycopg.Error):
                 pass
         self._writer = self._reader = None
-        self._writes_off = ("writes_off", "a forked child does not use its parent's storage")
+        self._writes_off = (
+            "writes_off",
+            "a forked child does not use its parent's storage",
+        )
 
     # ---------------------------------------------------------------- selection
 
     def run_selection(self, compute):
         end = time.monotonic() + self._remaining(SELECTION_BUDGET)
-        attempts = [self._source, self._source]
-        if self._source == "standby":
+        first = self._source
+        if self._wrote and self._writer is not None:
+            first = "main"  # the copy may not hold yet what this storage wrote
+        attempts = [first, first]
+        if first == "standby":
             attempts.append("main")
         last = None
         for number, source in enumerate(attempts):
@@ -1095,17 +1118,21 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
                 continue
             finally:
                 self._selecting = self._selection_end = None
-            if source != self._source:
+            if source != first:  # the copy failed twice: the main selected
                 self._source = source
                 self._selected_alone = False
                 self._standby_age = None
             return result
-        raise last or DbError("unreachable", "no server could serve the selection", TRANSIENT)
+        raise last or DbError(
+            "unreachable", "no server could serve the selection", TRANSIENT
+        )
 
     def _selection_conn(self, source, retry):
         if source == "main":
-            return self._writer.conn if self._writer is not None else (
-                self._reader.conn if self._reader is not None else None
+            return (
+                self._writer.conn
+                if self._writer is not None
+                else (self._reader.conn if self._reader is not None else None)
             )
         reader = self._reader
         if reader is None:
@@ -1125,13 +1152,17 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
     @contextmanager
     def selection_reads(self):
         conn = self._selecting or self._read_conn()
-        end = self._selection_end or time.monotonic() + self._remaining(SELECTION_BUDGET)
+        end = self._selection_end or time.monotonic() + self._remaining(
+            SELECTION_BUDGET
+        )
         remaining = max(0.001, end - time.monotonic())
         guard = _Guard(conn, remaining)
         with guard:
             try:
                 conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                conn.execute(f"SET LOCAL statement_timeout = {max(1, int(remaining * 1000))}")
+                conn.execute(
+                    f"SET LOCAL statement_timeout = {max(1, int(remaining * 1000))}"
+                )
             except psycopg.Error as exc:
                 raise classify(exc, guard.fired) from exc
             ok = False
@@ -1170,7 +1201,9 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
     def increment_attributes(self, attributes_to_increment, exec_id=None):
         keys = [f"{exec_id}:{name}" for name in attributes_to_increment]
         # exact decimals: one numeric[] for ints and floats alike
-        values = [Decimal(str(value or 0)) for value in attributes_to_increment.values()]
+        values = [
+            Decimal(str(value or 0)) for value in attributes_to_increment.values()
+        ]
         if not keys:
             return
 
@@ -1295,7 +1328,10 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         }
 
     def environment_ids(self, name):
-        return {row[0] for row in self._read("SELECT id FROM environment WHERE name = %s", (name,))}
+        return {
+            row[0]
+            for row in self._read("SELECT id FROM environment WHERE name = %s", (name,))
+        }
 
     # ---------------------------------------------------------------- sessions
 
@@ -1356,7 +1392,8 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         """Sessions of this host's dead processes become interrupted; other hosts' stay."""
         host = socket.gethostname()
         rows = self._read(
-            "SELECT id, pid FROM session WHERE status = 'running' AND host = %s", (host,)
+            "SELECT id, pid FROM session WHERE status = 'running' AND host = %s",
+            (host,),
         )
         dead = []
         for row in rows:
@@ -1597,7 +1634,8 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
             (exec_id,),
         )
         return {
-            row[0]: {"duration": row[1], "failed": row[2], "forced": None} for row in rows
+            row[0]: {"duration": row[1], "failed": row[2], "forced": None}
+            for row in rows
         }
 
     def newest_durations(self, names):
@@ -1760,7 +1798,10 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
             result = {}
             result["memo_rows"] = conn.execute(
                 "DELETE FROM fp_match WHERE checked_at < %s",
-                (timestamp - (0 if aggressive else dbmod.MEMO_RETENTION_DAYS) * dbmod.DAY,),
+                (
+                    timestamp
+                    - (0 if aggressive else dbmod.MEMO_RETENTION_DAYS) * dbmod.DAY,
+                ),
             ).rowcount
             result["snapshots"] = conn.execute(
                 "DELETE FROM collection_snapshot WHERE recorded_at < %s OR "

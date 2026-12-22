@@ -100,7 +100,11 @@ def inactive_reason(root=None, find_spec=importlib.util.find_spec):
     Without coverage testmon cannot record anything; a stage built for another Python
     version holds a driver compiled for it. The plugin entry registers nothing then.
     """
-    if find_spec("coverage") is None:
+    try:
+        spec = find_spec("coverage")
+    except (ImportError, ValueError):  # blocked (sys.modules["coverage"] = None)
+        spec = None
+    if spec is None:
         return "coverage is not installed in this environment"
     root = stage_root() if root is None else root
     if root:
