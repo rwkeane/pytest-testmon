@@ -254,7 +254,7 @@ The client can be staged: a directory that holds this testmon, its plugin metada
 driver, put first on `sys.path` through pytest's `pythonpath`. testmon treats a directory as
 a stage when both hold:
 
-- it holds the `testmon` package and a `testmon-stage.json` at its root, a note of the form
+- it holds the `testmon` package and an `equicloud-testmon-stage.json` at its root (the note `stage.sh` writes), a note of the form
   `{"python": "MAJOR.MINOR", ...}`;
 - it is not one of the interpreter's own site directories.
 

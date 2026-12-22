@@ -201,3 +201,24 @@ class TestReport:
             "collect": False,
             "message": report["mode"]["message"],
         }
+
+
+def test_a_stage_built_by_equicloud_stage_sh_is_recognised(tmp_path):
+    """EquiCloud's stage.sh writes its note as equicloud-testmon-stage.json: a stage laid out
+    as it builds one is a stage, and its Python version is read from that note."""
+    import json
+
+    from testmon import common
+
+    stage = tmp_path / "stage"
+    (stage / "testmon").mkdir(parents=True)
+    package_file = stage / "testmon" / "__init__.py"
+    package_file.write_text("")
+    (stage / "equicloud-testmon-stage.json").write_text(
+        json.dumps(
+            {"commit": "0" * 40, "python": "3.9", "abi": "x", "psycopg": "3.3.10"}
+        )
+    )
+    root = common.stage_root(str(package_file))
+    assert root == str(stage.resolve())
+    assert common.stage_python(root) == "3.9"

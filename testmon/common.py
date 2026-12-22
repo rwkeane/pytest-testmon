@@ -15,7 +15,7 @@ def _inside(path, real_root):
 # A stage (a directory holding this testmon, its plugin metadata and its database driver,
 # put first on sys.path through pytest's `pythonpath`) is marked by this JSON note at its
 # root: {"python": "MAJOR.MINOR", ...}, the Python version it was built for.
-STAGE_NOTE = "testmon-stage.json"
+STAGE_NOTE = "equicloud-testmon-stage.json"
 
 
 def _site_directories():
