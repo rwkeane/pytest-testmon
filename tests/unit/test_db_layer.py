@@ -6,6 +6,7 @@ import textwrap
 
 import pytest
 
+from testmon import admin
 from testmon import db as dbmod
 from testmon.config import DbLocation
 from testmon.db import DB, DbError
@@ -385,6 +386,14 @@ class TestSchema:
         with dbmod.open_database(DbLocation(str(path), False, "default")) as database:
             assert database.file_created
             assert database.schema_version() == dbmod.DATA_VERSION
+
+    def test_admin_reports_a_database_error_with_exit_status_2(self, tmp_path, capsys):
+        path = tmp_path / "s" / "db.sqlite"
+        with DB(str(path), shared=True, create=True) as database:
+            database.con.execute("DROP TABLE environment")
+        argv = ["--db", str(path), "explain", "t.py::t", "--env", "default"]
+        assert admin.main(argv) == 2
+        assert "testmon-admin: db_error: no such table" in capsys.readouterr().err
 
     def test_newer_incompatible_schema_is_refused(self, tmp_path):
         path = tmp_path / "s" / "db.sqlite"

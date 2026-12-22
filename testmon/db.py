@@ -919,7 +919,7 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
     # ---------------------------------------------------------------- metadata
 
     def schema_version(self):
-        return self.con.execute("PRAGMA user_version").fetchone()[0]
+        return self._read("PRAGMA user_version")[0][0]
 
     def write_attribute(self, attribute, data, exec_id=None):
         key = f"{exec_id}:{attribute}"
@@ -1031,9 +1031,7 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
     def environment_ids(self, name):
         return {
             row[0]
-            for row in self.con.execute(
-                "SELECT id FROM environment WHERE name = ?", (name,)
-            )
+            for row in self._read("SELECT id FROM environment WHERE name = ?", (name,))
         }
 
     # ---------------------------------------------------------------- sessions
@@ -1085,7 +1083,7 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
     def session_counts(self):
         return [
             dict(row)
-            for row in self.con.execute(
+            for row in self._read(
                 "SELECT status, count(*) AS n FROM session GROUP BY status"
             )
         ]
@@ -1489,28 +1487,34 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
         return stats
 
     def checkpoint(self, mode="TRUNCATE"):
-        return tuple(self.con.execute(f"PRAGMA wal_checkpoint({mode})").fetchone())
+        return tuple(self._read(f"PRAGMA wal_checkpoint({mode})")[0])
 
     def integrity_check(self):
         return [row[0] for row in self._read("PRAGMA integrity_check")]
 
     def backup(self, dest_path):
         """Consistent online copy (sqlite backup API) to dest_path (private permissions)."""
-        dest = sqlite3.connect(dest_path)
         try:
-            self.con.backup(dest)
-        finally:
-            dest.close()
+            dest = sqlite3.connect(dest_path)
+            try:
+                self.con.backup(dest)
+            finally:
+                dest.close()
+        except sqlite3.Error as exc:
+            raise DbError.from_sqlite(exc) from exc
         if os.name == "posix":
             os.chmod(dest_path, 0o600)
 
     def restore_from(self, src_path):
         """Replace this database's content with src_path's (writers wait on the lock)."""
-        src = sqlite3.connect(f"file:{os.path.abspath(src_path)}?mode=ro", uri=True)
         try:
-            src.backup(self.con)
-        finally:
-            src.close()
+            src = sqlite3.connect(f"file:{os.path.abspath(src_path)}?mode=ro", uri=True)
+            try:
+                src.backup(self.con)
+            finally:
+                src.close()
+        except sqlite3.Error as exc:
+            raise DbError.from_sqlite(exc) from exc
 
     def table_counts(self):
         return {
