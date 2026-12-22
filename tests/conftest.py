@@ -1,9 +1,12 @@
 import gc
+import os
 import warnings
 
 import pytest
 
 from tests.lib4tests import FLAVORS
+from tests.postgres import cluster as clustermod
+from tests.postgres.backends import backends_for
 
 
 class TestmonTestHooks:
@@ -19,7 +22,27 @@ def pytest_addhooks(pluginmanager):
     pluginmanager.add_hookspecs(TestmonTestHooks)
 
 
+# the PostgreSQL tests exist only where PGSERVICEFILE names the test servers
+collect_ignore = [] if clustermod.configured() else ["postgres/test_postgres.py"]
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "sqlite_only(reason): tests a SQLite mechanism; not run on PostgreSQL",
+    )
+    if os.environ.get("TESTMON_REQUIRE_POSTGRES") and not clustermod.configured():
+        raise pytest.UsageError(
+            "the PostgreSQL tests need PGSERVICEFILE naming the test servers "
+            "(python tests/postgres/servers.py start)"
+        )
+
+
 def pytest_generate_tests(metafunc):
+    if "backend" in metafunc.fixturenames:
+        metafunc.parametrize(
+            "backend", backends_for(list(metafunc.definition.iter_markers()))
+        )
     if "local_remote" in metafunc.fixturenames:
         flavors = dict(FLAVORS)
         metafunc.config.hook.pytest_testmon_flavors(flavors=flavors)

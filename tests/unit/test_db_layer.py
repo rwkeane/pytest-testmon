@@ -35,8 +35,8 @@ def clock(monkeypatch):
 
 
 @pytest.fixture
-def database(tmp_path, clock):  # pylint: disable=unused-argument
-    database, env_id = new_db(tmp_path / "db.sqlite")
+def database(tmp_path, clock, backend):  # pylint: disable=unused-argument
+    database, env_id = new_db(tmp_path / "db.sqlite", backend=backend)
     database.env_id = env_id
     yield database
     database.close()
@@ -180,6 +180,7 @@ class TestWritePath:
 
 
 class TestConnection:
+    @pytest.mark.sqlite_only(reason="the connection's PRAGMA settings")
     def test_pragmas(self, database):
         con = database.con
         assert con.isolation_level is None
@@ -191,6 +192,9 @@ class TestConnection:
             con.execute("PRAGMA application_id").fetchone()[0] == dbmod.APPLICATION_ID
         )
 
+    @pytest.mark.sqlite_only(
+        reason="BEGIN IMMEDIATE/DEFERRED, seen by sqlite3's trace callback"
+    )
     def test_writes_begin_immediate_reads_deferred(self, database):
         statements = []
         database.con.set_trace_callback(statements.append)
@@ -206,6 +210,7 @@ class TestConnection:
         ]
         assert begins == ["BEGIN IMMEDIATE", "BEGIN IMMEDIATE", "BEGIN DEFERRED"]
 
+    @pytest.mark.sqlite_only(reason="retry on 'database is locked'")
     def test_retry_until_success(self, database, monkeypatch):
         monkeypatch.setattr(dbmod.time, "sleep", lambda seconds: None)
         attempts = []
@@ -219,6 +224,7 @@ class TestConnection:
         assert database.write(body) == "done"
         assert len(attempts) == dbmod.WRITE_ATTEMPTS
 
+    @pytest.mark.sqlite_only(reason="retry on 'database is locked'")
     def test_retry_gives_up_with_typed_error(self, database, monkeypatch):
         monkeypatch.setattr(dbmod.time, "sleep", lambda seconds: None)
         attempts = []
@@ -233,6 +239,7 @@ class TestConnection:
         assert len(attempts) == dbmod.WRITE_ATTEMPTS
         assert not database.con.in_transaction
 
+    @pytest.mark.sqlite_only(reason="sqlite3 error classes")
     def test_other_errors_are_not_retried(self, database):
         attempts = []
 
@@ -642,6 +649,7 @@ class TestBoundedGrowth:
 
 
 class TestBackup:
+    @pytest.mark.sqlite_only(reason="the file backup API (PostgreSQL: pg_dump, step 4)")
     def test_backup_and_restore(self, database, tmp_path):
         database.record_observations(
             database.env_id, [observation("t", [dep("a.py", V1, [0])])]

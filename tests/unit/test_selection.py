@@ -20,12 +20,13 @@ from testmon.selection import (
     conftest_chain,
     context_hash,
 )
+from tests.postgres import backends
 from tests.unit.dbhelpers import dep, fingerprint, module, new_db, observation, tree
 
 
 @pytest.fixture
-def database(tmp_path):
-    database, env_id = new_db(tmp_path / "db.sqlite")
+def database(tmp_path, backend):
+    database, env_id = new_db(tmp_path / "db.sqlite", backend=backend)
     database.env_id = env_id
     yield database
     database.close()
@@ -305,9 +306,12 @@ def reference_decisions(generated, current):
 
 @settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(generated=observations, current=current_state)
-def test_engine_matches_reference(generated, current):
+def test_engine_matches_reference(backend, generated, current):
     with tempfile.TemporaryDirectory() as tmp:
-        database, env_id = new_db(os.path.join(tmp, "db.sqlite"))
+        if backend == "postgres":
+            database, env_id = backends.reused_pg_db()
+        else:
+            database, env_id = new_db(os.path.join(tmp, "db.sqlite"))
         try:
             for test_name, deps, failed, superseded in generated:
                 obs = observation(

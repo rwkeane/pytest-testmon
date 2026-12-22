@@ -1,9 +1,10 @@
 """L3: git scenarios across checkouts, branches and history rewrites (see the test plan)."""
 
 import os
-import sqlite3
 
 import pytest
+
+from tests.postgres import backends
 
 from tests.shared.helpers import (
     ALL_SAMPLE_TESTS,
@@ -46,13 +47,9 @@ SHOUT_CHANGED = {
 
 
 def observation_count(shared_db, test_name):
-    con = sqlite3.connect(shared_db)
-    try:
-        return con.execute(
-            "SELECT count(*) FROM observation WHERE test_name = ?", (test_name,)
-        ).fetchone()[0]
-    finally:
-        con.close()
+    return backends.query(
+        shared_db, "SELECT count(*) FROM observation WHERE test_name = ?", (test_name,)
+    )[0][0]
 
 
 class TestCheckoutIndependence:

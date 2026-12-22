@@ -288,13 +288,9 @@ def init_db(path):
 
 
 def observation_total(shared_db):
-    import sqlite3  # pylint: disable=import-outside-toplevel
+    from tests.postgres import backends  # pylint: disable=import-outside-toplevel
 
-    con = sqlite3.connect(str(shared_db))
-    try:
-        return con.execute("SELECT count(*) FROM observation").fetchone()[0]
-    finally:
-        con.close()
+    return backends.query(shared_db, "SELECT count(*) FROM observation")[0][0]
 
 
 def copy_without_git(src, dest):

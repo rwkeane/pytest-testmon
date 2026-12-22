@@ -65,10 +65,11 @@ def test_six_agents_three_branches(tmp_path, shared_db, attempt):  # pylint: dis
 WRITER = """
     import sys, time
     from testmon import db
+    from testmon.config import location_for
     from testmon.process_code import checksums_to_blob
     path, seconds = sys.argv[1], float(sys.argv[2])
-    database = db.DB(path, shared=True)
-    env_ids = [row[0] for row in database.con.execute("SELECT id FROM environment")]
+    database = db.open_database(location_for(path, "/", "cli"))
+    env_ids = sorted(database.environment_ids("default"))
     deadline = time.time() + seconds
     n = 0
     while time.time() < deadline:
@@ -108,6 +109,7 @@ def recorded(tmp_path, shared_db):
     return repo
 
 
+@pytest.mark.sqlite_only(reason="another process holding the file lock")
 def test_lock_at_selection_runs_everything(recorded, shared_db, tmp_path):
     recorded.write(MUL_CHANGED)
     with LockHolder(shared_db, tmp_path, "exclusive"):
@@ -117,6 +119,7 @@ def test_lock_at_selection_runs_everything(recorded, shared_db, tmp_path):
     assert {run.reason(name) for name in EVERY_TEST} == {"fallback"}
 
 
+@pytest.mark.sqlite_only(reason="another process holding the file lock")
 def test_lock_at_selection_with_error_policy(recorded, shared_db, tmp_path):
     with LockHolder(shared_db, tmp_path, "exclusive"):
         run = run_pytest(recorded.path, shared_db)  # error is the default
@@ -126,6 +129,7 @@ def test_lock_at_selection_with_error_policy(recorded, shared_db, tmp_path):
     assert "lock_timeout" in run.output
 
 
+@pytest.mark.sqlite_only(reason="another process holding the file lock")
 def test_lock_while_writing_drops_batches_only(recorded, shared_db, tmp_path):
     recorded.write(MUL_CHANGED)  # only test_mul depends on mul()
     with LockHolder(shared_db, tmp_path, "write"):
@@ -145,7 +149,8 @@ def test_lock_while_writing_drops_batches_only(recorded, shared_db, tmp_path):
 INCREMENT = """
     import sys
     from testmon import db
-    database = db.DB(sys.argv[1], shared=True)
+    from testmon.config import location_for
+    database = db.open_database(location_for(sys.argv[1], "/", "cli"))
     for _ in range(100):
         database.increment_attributes({"counter": 1})
     database.close()

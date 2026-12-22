@@ -4,12 +4,19 @@ import json
 import subprocess
 import sys
 
+import pytest
+
 from tests.shared.conftest import linux_only
 from tests.shared.fixtures import assert_consistent, python, query
 from tests.shared.helpers import ALL_SAMPLE_TESTS, GitRepo, assert_ran, run_pytest
 from tests.shared.test_scenarios import ADD, ADD_CHANGED, MUL_CHANGED
 
-pytestmark = linux_only
+pytestmark = [
+    linux_only,
+    pytest.mark.sqlite_only(
+        reason="the file's lifecycle: backups, checkpoints, VACUUM (PostgreSQL: step 4)"
+    ),
+]
 
 
 def admin(*args):

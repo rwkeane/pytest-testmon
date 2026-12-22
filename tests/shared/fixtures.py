@@ -8,6 +8,7 @@ import textwrap
 import time
 from pathlib import Path
 
+from tests.postgres import backends
 from tests.shared.helpers import ALL_SAMPLE_TESTS, GitRepo, clean_env
 
 MANY = 300  # > TEST_BATCH_SIZE: a run writes several batches
@@ -60,16 +61,14 @@ def connect(shared_db):
 
 
 def query(shared_db, sql, params=()):
-    con = connect(shared_db)
-    try:
-        return con.execute(sql, params).fetchall()
-    finally:
-        con.close()
+    return backends.query(shared_db, sql, params)
 
 
 def assert_consistent(shared_db):
-    """integrity_check ok and no observation without exactly dep_count dependencies."""
-    assert query(shared_db, "PRAGMA integrity_check") == [("ok",)]
+    """integrity_check ok (SQLite) and no observation without exactly dep_count
+    dependencies."""
+    if not isinstance(shared_db, backends.PgSharedDb):
+        assert query(shared_db, "PRAGMA integrity_check") == [("ok",)]
     broken = query(
         shared_db,
         "SELECT o.id FROM observation o LEFT JOIN observation_dep od "

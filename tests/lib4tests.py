@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from typing import Callable
 
 import pytest
@@ -153,8 +154,27 @@ def make_shared_flavor(testdir):
     )
 
 
+def make_postgres_flavor(testdir):  # pylint: disable=unused-argument
+    """The shared flavor on a fresh PostgreSQL database of the test servers."""
+    from tests.postgres import (  # pylint: disable=import-outside-toplevel
+        backends,
+        cluster,
+    )
+
+    test_db = cluster.cluster().new_database()
+    return make_flavor(
+        testdir,
+        "postgres",
+        extra_args=(f"--testmon-shared-db={test_db.locator}",),
+        open_db=lambda: backends.attach_adapter(test_db.open(), test_db),
+    )
+
+
 # the same tests against a shared database outside the project directory
 FLAVORS["shared"] = make_shared_flavor
+# and on PostgreSQL, when PGSERVICEFILE names the test servers (tests/postgres/servers.py)
+if os.environ.get("PGSERVICEFILE") or os.environ.get("TESTMON_PG_BASE_SERVICEFILE"):
+    FLAVORS["postgres"] = make_postgres_flavor
 if importlib.util.find_spec("xdist"):
     FLAVORS["xdist"] = lambda testdir: make_flavor(
         testdir, "xdist", extra_args=("-n", "2")

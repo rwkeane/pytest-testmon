@@ -49,7 +49,13 @@ def tree(files):
     return source_tree
 
 
-def new_db(path, shared=False):
+def new_db(path, shared=False, backend="sqlite"):
+    """(storage, env_id) with one environment; backend "postgres": a fresh database of the
+    test servers, its storage given `con` for the tests' SQL (tests/postgres/backends.py)."""
+    if backend == "postgres":
+        from tests.postgres import backends  # pylint: disable=import-outside-toplevel
+
+        return backends.new_pg_db()
     database = dbmod.DB(str(path), shared=shared, create=shared)
     env_id, _ = database.fetch_or_create_environment("default", "pkgs", "3.12")
     return database, env_id

@@ -26,7 +26,13 @@ from tests.shared.helpers import (
 )
 from tests.shared.test_scenarios import MUL, MUL_CHANGED
 
-pytestmark = linux_only
+pytestmark = [
+    linux_only,
+    pytest.mark.sqlite_only(
+        reason="faults of the file: kills mid-write, corruption, permissions, "
+        "injected sqlite errors (PostgreSQL: tests/postgres)"
+    ),
+]
 
 not_root = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
 

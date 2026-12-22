@@ -24,7 +24,6 @@ A failure writes a replay bundle (seed, op log, reports) and names it in the mes
 import json
 import os
 import random
-import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +31,7 @@ from pathlib import Path
 import pytest
 
 from tests.differential.project import initial_files, random_edit
+from tests.postgres import backends
 from tests.shared.conftest import linux_only
 from tests.shared.helpers import GitRepo, clean_env, init_db, run_pytest
 
@@ -81,30 +81,30 @@ def full_outcomes(checkout, plugin_dir, out):
 
 
 def deps_hashes(db_path, ids=None):
-    con = sqlite3.connect(db_path)
-    try:
-        if ids is None:
-            rows = con.execute(
-                "SELECT test_name, deps_hash FROM observation"
-            ).fetchall()
-            return {name: bytes(digest) for name, digest in rows}
-        return {
-            row[0]: bytes(row[1])
-            for row in con.execute(
-                f"SELECT id, deps_hash FROM observation WHERE id IN ({','.join('?' * len(ids))})",
-                list(ids),
-            )
-        }
-    finally:
-        con.close()
+    if ids is None:
+        rows = backends.query(db_path, "SELECT test_name, deps_hash FROM observation")
+        return {name: bytes(digest) for name, digest in rows}
+    if not ids:
+        return {}
+    return {
+        row[0]: bytes(row[1])
+        for row in backends.query(
+            db_path,
+            f"SELECT id, deps_hash FROM observation WHERE id IN ({','.join('?' * len(ids))})",
+            list(ids),
+        )
+    }
 
 
 class Session:
-    def __init__(self, tmp_path, seed):
+    def __init__(self, tmp_path, seed, backend="sqlite"):
         self.tmp = tmp_path
         self.seed = seed
         self.rng = random.Random(seed)
-        self.shared_db = init_db(tmp_path / "cache" / "shared.sqlite")
+        # the database under test; the scratch databases (the reference) stay SQLite
+        self.shared_db = backends.shared_database(
+            tmp_path / "cache" / "shared.sqlite", backend
+        )
         self.main = GitRepo.init(tmp_path / "checkout-a", initial_files(seed))
         self.main.git("branch", "other")
         self.other = self.main.worktree(tmp_path / "checkout-b", "other")
@@ -238,8 +238,8 @@ class Session:
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_differential(tmp_path, seed):
-    session = Session(tmp_path, seed)
+def test_differential(tmp_path, seed, backend):
+    session = Session(tmp_path, seed, backend)
     stats = {"selected": 0, "deselected": 0}
     for index in range(STEPS):
         repo = session.main if index == 0 else session.step()

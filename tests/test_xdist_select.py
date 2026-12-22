@@ -6,7 +6,12 @@ pytest.importorskip("xdist")
 
 
 @pytest.fixture
-def testdir(pytester):
+def testdir(pytester, backend):
+    if backend == "postgres":
+        from tests.postgres import cluster  # pylint: disable=import-outside-toplevel
+
+        locator = cluster.cluster().new_database().locator
+        pytester.makeini(f"[pytest]\ntestmon_shared_db = {locator}\n")
     pytester.makepyfile(
         dependency="""
             def value():
