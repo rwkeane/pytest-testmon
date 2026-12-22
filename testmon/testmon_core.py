@@ -187,6 +187,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         db_location=None,
         timeout=db.DEFAULT_TIMEOUT,
         open_db=True,
+        standby_max_age=None,
     ):
         self.rootdir = rootdir
         self.source_tree = SourceTree(rootdir=self.rootdir)
@@ -199,7 +200,10 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         else:
             self.db_location = db_location or resolve_db_location(rootdir)
             self.db = db.open_database(
-                self.db_location, readonly=readonly, timeout=timeout
+                self.db_location,
+                readonly=readonly,
+                timeout=timeout,
+                standby_max_age=standby_max_age,
             )
 
         # Initialize instance variables (will be set by init methods)
@@ -220,6 +224,8 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         self._durations = None
         self.session_id = None
         self.dropped_batches = 0
+        self.observations_stored = 0
+        self._routing = None
         self.write_time = 0.0
         self.gc_time = 0.0
         self.warnings = []
@@ -239,6 +245,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         project="",
         db_location=None,
         timeout=db.DEFAULT_TIMEOUT,
+        standby_max_age=None,
     ):
         instance = cls(
             rootdir,
@@ -246,6 +253,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             readonly=False,
             db_location=db_location,
             timeout=timeout,
+            standby_max_age=standby_max_age,
         )
         try:
             instance._init_for_local_run(
@@ -361,7 +369,14 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         """
         database, self.db = self.db, None
         if database is not None:
+            self._routing = database.routing_info()
             database.close()
+
+    def routing_info(self):
+        """Where reads and writes went (None for a single-file database)."""
+        if self.db is not None:
+            return self.db.routing_info()
+        return self._routing
 
     def __enter__(self):
         return self
@@ -373,6 +388,12 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         if message not in self.warnings:
             self.warnings.append(message)
             logger.warning(message)
+
+    def warn_write_failure(self, message, exc):
+        """A write that did not happen; a run whose writes are off says so once, in its
+        header and summary, rather than once per kind of write."""
+        if exc.reason_code != "writes_off":
+            self.warn(message)
 
     # ------------------------------------------------------------------ queries
 
@@ -417,12 +438,19 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
     # ------------------------------------------------------------------ selection
 
     def determine_stable(self, context_files=(), use_snapshots=True):
-        result = selection.compute_selection(
-            self.db,
-            self.exec_id,
-            self.source_tree,
-            context_files=context_files,
-            use_snapshots=use_snapshots,
+        if self.exec_id is None:
+            # an environment the database does not know and cannot record (its main is
+            # unreachable): nothing is deselected, every requested test runs
+            self.apply_selection(selection.SelectionResult())
+            return
+        result = self.db.run_selection(
+            lambda: selection.compute_selection(
+                self.db,
+                self.exec_id,
+                self.source_tree,
+                context_files=context_files,
+                use_snapshots=use_snapshots,
+            )
         )
         self.apply_selection(result)
         try:
@@ -430,7 +458,9 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                 result.new_memo, result.used_observation_ids
             )
         except db.DbError as exc:
-            self.warn(f"testmon: could not store selection cache ({exc})")
+            self.warn_write_failure(
+                f"testmon: could not store selection cache ({exc})", exc
+            )
 
     def apply_selection(self, result: selection.SelectionResult):
         self.selection = result
@@ -509,17 +539,19 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             return
         start = time.perf_counter()
         try:
-            self.db.insert_test_file_fps(
+            stored = self.db.insert_test_file_fps(
                 test_executions_fingerprints,
                 self.exec_id,
                 supersede=self.selection.valid_failing if self.selection else None,
             )
+            self.observations_stored += stored or 0
         except db.DbError as exc:
             self.dropped_batches += 1
-            self.warn(
-                f"testmon: could not store dependency data ({exc}); "
-                "the affected tests will run again next time"
-            )
+            if self.dropped_batches == 1:  # one warning; the summary counts the rest
+                self.warn(
+                    f"testmon: could not store dependency data ({exc}); the records of "
+                    "the affected tests may not have been stored"
+                )
         finally:
             self.write_time += time.perf_counter() - start
 
@@ -538,7 +570,9 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         try:
             self.db.record_collection_snapshots(self.exec_id, snapshots)
         except db.DbError as exc:
-            self.warn(f"testmon: could not store the collection snapshot ({exc})")
+            self.warn_write_failure(
+                f"testmon: could not store the collection snapshot ({exc})", exc
+            )
 
     def sync_db_fs_tests(self, retain, context_files=()):
         """Upstream name. Nothing is deleted any more: other branches' tests stay."""
@@ -558,7 +592,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                 git_head=git_current_head(self.rootdir or None),
             )
         except db.DbError as exc:
-            self.warn(f"testmon: could not record the session ({exc})")
+            self.warn_write_failure(f"testmon: could not record the session ({exc})", exc)
 
     def finish_session(self, stats, select, status="finished", gc_policy=None):
         """Store run statistics and do opportunistic maintenance; failures only warn."""
@@ -586,12 +620,14 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                     dropped_batches=self.dropped_batches,
                 )
         except db.DbError as exc:
-            self.warn(f"testmon: could not store run statistics ({exc})")
+            self.warn_write_failure(
+                f"testmon: could not store run statistics ({exc})", exc
+            )
         start = time.perf_counter()
         try:
             self.db.maybe_gc(**(gc_policy or {}))
         except db.DbError as exc:
-            self.warn(f"testmon: database cleanup failed ({exc})")
+            self.warn_write_failure(f"testmon: database cleanup failed ({exc})", exc)
         finally:
             self.gc_time = time.perf_counter() - start
 

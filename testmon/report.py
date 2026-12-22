@@ -98,17 +98,24 @@ def build_report(  # pylint: disable=too-many-locals,too-many-arguments
         if selection_result is not None:
             timings["selection"] = selection_result.elapsed
 
+    db_info = {
+        "path": location.path if location else None,
+        "shared": bool(location.shared) if location else False,
+        "source": location.source if location else None,
+        "new": bool(testmon_data.new_db) if testmon_data is not None else False,
+    }
+    routing = testmon_data.routing_info() if testmon_data is not None else None
+    if routing is not None:
+        # PostgreSQL: where reads and writes went, the database's identity, the copy's
+        # age when it selected alone (absent for a single-file database)
+        db_info["routing"] = routing
+
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "testmon_version": TESTMON_VERSION,
         "rootdir": rootdir,
         "exitstatus": int(exitstatus),
-        "db": {
-            "path": location.path if location else None,
-            "shared": bool(location.shared) if location else False,
-            "source": location.source if location else None,
-            "new": bool(testmon_data.new_db) if testmon_data is not None else False,
-        },
+        "db": db_info,
         "mode": {
             "select": bool(tm_conf.select) if tm_conf else False,
             "collect": bool(tm_conf.collect) if tm_conf else False,
@@ -140,6 +147,7 @@ def build_report(  # pylint: disable=too-many-locals,too-many-arguments
             if selection_result
             else 0,
             "dropped_batches": getattr(testmon_data, "dropped_batches", 0),
+            "observations_stored": getattr(testmon_data, "observations_stored", 0),
         },
         "reasons": reason_counts,
         "run_stats": run_stats,

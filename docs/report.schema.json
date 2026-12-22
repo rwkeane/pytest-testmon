@@ -18,10 +18,32 @@
       "type": "object",
       "required": ["path", "shared", "source", "new"],
       "properties": {
-        "path": {"type": ["string", "null"]},
+        "path": {"type": ["string", "null"], "description": "the file, or the locator pg-service:NAME"},
         "shared": {"type": "boolean"},
-        "source": {"type": ["string", "null"], "description": "cli | env:TESTMON_SHARED_DB | ini | env:TESTMON_DATAFILE | default"},
-        "new": {"type": "boolean"}
+        "source": {"type": ["string", "null"], "description": "cli | env:TESTMON_SHARED_DB | ini | conftest | env:TESTMON_DATAFILE | default"},
+        "new": {"type": "boolean"},
+        "routing": {
+          "description": "PostgreSQL only (null, or absent in older reports, otherwise): where the run's reads and writes went.",
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["backend", "locator", "identity", "reads", "writes", "writes_off_reason", "main_reachable", "selected_alone", "standby_age", "unknown_environment"],
+              "properties": {
+                "backend": {"const": "postgres"},
+                "locator": {"type": "string"},
+                "identity": {"type": ["string", "null"], "description": "the database the run opened"},
+                "reads": {"enum": ["standby", "main", null], "description": "the server selection read"},
+                "writes": {"enum": ["main", "off", "none"]},
+                "writes_off_reason": {"type": ["string", "null"], "description": "reason_code: detail, while writes are off"},
+                "main_reachable": {"type": "boolean"},
+                "selected_alone": {"type": "boolean", "description": "the copy selected while the main was unreachable"},
+                "standby_age": {"type": ["number", "null"], "description": "seconds since the copy's newest replayed commit, when it selected alone"},
+                "unknown_environment": {"type": "boolean", "description": "the copy did not know the environment and the main was unreachable: nothing deselected, nothing stored"}
+              }
+            }
+          ]
+        }
       }
     },
     "mode": {
@@ -41,9 +63,10 @@
           "type": "object",
           "required": ["reason_code", "detail", "policy"],
           "properties": {
-            "reason_code": {"enum": ["missing", "open_failed", "permission", "corrupt", "incompatible_schema", "foreign_db", "lock_timeout", "io", "db_error", "foreign_checkout"]},
+            "reason_code": {"enum": ["missing", "open_failed", "permission", "corrupt", "incompatible_schema", "foreign_db", "lock_timeout", "io", "db_error", "foreign_checkout", "driver_missing", "config", "auth", "read_only", "identity", "unreachable", "replay_conflict", "no_reader", "writes_off", "unsupported"]},
             "detail": {"type": "string"},
-            "policy": {"enum": ["run-all", "error"]}
+            "policy": {"enum": ["run-all", "error"]},
+            "kind": {"enum": ["configuration", "transient", null], "description": "configuration: the run stopped before any test, whatever the policy; transient: passes with time"}
           }
         }
       ]
@@ -76,7 +99,7 @@
     "timings": {"type": "object", "additionalProperties": {"type": "number"}},
     "counts": {
       "type": "object",
-      "required": ["collected", "selected", "deselected", "file_ignored", "observations_reused", "observations_known", "dropped_batches"],
+      "required": ["collected", "selected", "deselected", "file_ignored", "observations_reused", "observations_known", "dropped_batches", "observations_stored"],
       "additionalProperties": {"type": "integer", "minimum": 0}
     },
     "reasons": {"type": "object", "additionalProperties": {"type": "integer"}},

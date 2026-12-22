@@ -336,6 +336,7 @@ def init_testmon_data(config: Config):
         project=project,
         db_location=location,
         timeout=timeout,
+        standby_max_age=settings.get("standby_max_age"),
     )
     config.testmon_data = testmon_data
     timings["db_open"] = time.perf_counter() - start
@@ -404,11 +405,18 @@ def handle_db_failure(config, error: db.DbError):
         )
     except ValueError as exc:
         raise pytest.UsageError(str(exc)) from exc
+    kind = getattr(error, "kind", None)
+    if kind == db.CONFIGURATION:
+        # a fault of configuration stops the run, whatever the policy: running
+        # everything would hide it
+        policy = FALLBACK_ERROR
     config.testmon_fallback = {
         "reason_code": error.reason_code,
         "detail": error.detail,
         "policy": policy,
     }
+    if kind is not None:
+        config.testmon_fallback["kind"] = kind
     if policy == FALLBACK_ERROR:
         write_early_report(config)
         pytest.exit(
@@ -532,9 +540,44 @@ def pytest_report_header(config):
                 f"\ntestmon: shared db {location.path} "
                 f"(deselectable tests: {reused}, source: {location.source})"
             )
+        routing = testmon_data.routing_info()
+        if routing is not None and get_running_as(config) != "worker":
+            tm_conf.message += "".join(f"\n{line}" for line in routing_lines(routing))
         if get_running_as(config) != "worker":
             tm_conf.message += survey_notification(testmon_data)
     return tm_conf.message
+
+
+def routing_lines(routing):
+    """The header's account of a PostgreSQL run: where reads and writes go, and why."""
+    lines = []
+    if not routing["main_reachable"]:
+        if routing["unknown_environment"]:
+            reads = "the local copy does not know this environment: no test is deselected"
+        elif routing["selected_alone"]:
+            age = routing["standby_age"] or 0
+            reads = (
+                f"selecting from the local copy alone (its newest record is "
+                f"{age / 3600:.1f} h old; a failure the main recorded since is not seen)"
+            )
+        else:
+            reads = f"reads: {routing['reads']}"
+        lines.append(
+            f"testmon: main database unreachable - {reads}; writes off: this run's "
+            "records are not stored"
+        )
+    elif routing["writes"] == "off" and routing["writes_off_reason"]:
+        lines.append(
+            f"testmon: writes off ({routing['writes_off_reason']}): this run's records "
+            "are not stored"
+        )
+    reads = {"standby": "local copy", "main": "main"}.get(routing["reads"], "none")
+    lines.append(
+        f"testmon: postgres {routing['locator']} database {routing['identity']}: "
+        f"reads from the {reads}, writes to "
+        + ("the main" if routing["writes"] == "main" else routing["writes"])
+    )
+    return lines
 
 
 def survey_notification(testmon_data):
@@ -702,6 +745,23 @@ class TestmonSession:
         for filename in run_info.get("ignored_files") or ():
             names.update(self.testmon_data.ignorable_files.get(filename, ()))
         return names
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_terminal_summary(self, terminalreporter):
+        """PostgreSQL: what this run stored, and why its writes stopped if they did."""
+        routing = self.testmon_data.routing_info()
+        if routing is None:
+            return
+        data = self.testmon_data
+        line = (
+            f"testmon: stored {data.observations_stored} observation(s) in database "
+            f"{routing['identity']}"
+        )
+        if data.dropped_batches:
+            line += f"; {data.dropped_batches} batch(es) not stored"
+        if routing["writes"] == "off" and routing["writes_off_reason"]:
+            line += f"; writes off ({routing['writes_off_reason']})"
+        terminalreporter.write_line(line)
 
     def pytest_sessionfinish(self, session, exitstatus):  # pylint: disable=unused-argument
         select = self.config.testmon_config.select
@@ -882,6 +942,10 @@ class TestmonSelect:
         if not verbose >= 2:
             return
 
+        try:
+            stats = self.testmon_data.fetch_saving_stats(self.config.testmon_config.select)
+        except db.DbError:
+            return  # a reporting read never changes the run
         (
             run_saved_time,
             run_all_time,
@@ -891,7 +955,7 @@ class TestmonSelect:
             total_all_time,
             total_saved_tests,
             total_tests_all,
-        ) = self.testmon_data.fetch_saving_stats(self.config.testmon_config.select)
+        ) = stats
 
         terminal_reporter = TerminalReporter(self.config)
         potential_or_not = ""

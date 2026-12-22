@@ -39,6 +39,7 @@ import time
 import uuid
 import weakref
 from contextlib import contextmanager
+from decimal import Decimal
 
 from testmon import db as dbmod
 from testmon.config import DEFAULT_STANDBY_MAX_AGE_HOURS
@@ -1168,7 +1169,8 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
 
     def increment_attributes(self, attributes_to_increment, exec_id=None):
         keys = [f"{exec_id}:{name}" for name in attributes_to_increment]
-        values = [value or 0 for value in attributes_to_increment.values()]
+        # exact decimals: one numeric[] for ints and floats alike
+        values = [Decimal(str(value or 0)) for value in attributes_to_increment.values()]
         if not keys:
             return
 
