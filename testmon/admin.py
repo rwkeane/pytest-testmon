@@ -1,8 +1,9 @@
 """testmon-admin: inspect and maintain a testmon database outside pytest.
 
-    testmon-admin [--db PATH | --rootdir DIR] [--json] COMMAND
+    testmon-admin [--db PATH | --db pg-service:NAME | --rootdir DIR] [--json] COMMAND
 
-    init                       create the shared database (once per machine)
+    init                       create the shared database (once per machine; for
+                               PostgreSQL, the schema and identity on the main)
     stats                      row counts, file sizes, sessions
     check                      PRAGMA integrity_check (exit 1 when not ok)
     gc [--aggressive] [--retention-days N] [--max-versions N]
@@ -27,14 +28,27 @@ import tempfile
 
 from testmon import db as dbmod
 from testmon import selection
-from testmon.config import DbLocation, read_project_ini, resolve_db_location
+from testmon.config import (
+    PG_SERVICE_PREFIX,
+    DbLocation,
+    parse_locator,
+    read_project_ini,
+    resolve_db_location,
+)
 from testmon.process_code import blob_to_checksums
 from testmon.testmon_core import SourceTree
 
 
 def resolve(args):
+    """The database named by --db (a path or pg-service:NAME), else as pytest finds it.
+
+    Raises ValueError for a malformed locator (main() reports it as a usage error).
+    """
     rootdir = os.path.abspath(args.rootdir)
     if args.db:
+        service = parse_locator(args.db)  # the tag is read before any path expansion
+        if service is not None:
+            return DbLocation(PG_SERVICE_PREFIX + service, True, "cli", service)
         return DbLocation(os.path.abspath(os.path.expanduser(args.db)), True, "cli")
     ini = read_project_ini(rootdir)
     return resolve_db_location(rootdir, ini_value=ini.get("testmon_shared_db"))
@@ -42,7 +56,7 @@ def resolve(args):
 
 def open_db(args):
     location = resolve(args)
-    if not os.path.exists(location.path):
+    if location.service is None and not os.path.exists(location.path):
         raise SystemExit(f"testmon-admin: no database at {location.path}")
     return dbmod.open_database(location)
 
@@ -61,6 +75,8 @@ def emit(args, data, text=None):
 
 def cmd_init(args):
     location = resolve(args)
+    if location.service is not None:
+        return init_postgres(args, location)
     path = location.path
     existed = os.path.exists(path) and os.path.getsize(path) > 0
     with dbmod.open_database(location, create=True) as database:
@@ -70,6 +86,26 @@ def cmd_init(args):
         args,
         {"path": path, "created": not existed, "schema_version": version},
         f"{path}: {state} (schema {version})",
+    )
+    return 0
+
+
+def init_postgres(args, location):
+    """Create the schema and the database's identity on the main (repeatable)."""
+    with dbmod.open_database(location, create=True) as database:
+        info = database.routing_info()
+        version = database.schema_version()
+    created = bool(database.file_created)
+    state = "created" if created else "already existed"
+    emit(
+        args,
+        {
+            "path": location.path,
+            "created": created,
+            "schema_version": version,
+            "identity": info["identity"],
+        },
+        f"{location.path}: {state} (schema {version}, identity {info['identity']})",
     )
     return 0
 
@@ -260,7 +296,7 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="testmon-admin", description=__doc__.split("\n")[0]
     )
-    parser.add_argument("--db", help="database path")
+    parser.add_argument("--db", help="database path, or pg-service:NAME")
     parser.add_argument("--rootdir", default=".", help="project/checkout directory")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -293,7 +329,13 @@ def build_parser():
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.db:
+        try:
+            parse_locator(args.db)
+        except ValueError as exc:
+            parser.error(str(exc))  # usage error: exit status 2
     try:
         return args.func(args)
     except dbmod.DbError as exc:

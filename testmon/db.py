@@ -82,18 +82,47 @@ class TestmonDbException(Exception):
     __test__ = False
 
 
+# DbError.kind: how the caller must treat the failure (None: as the reason_code says, the
+# SQLite backend's behaviour).
+CONFIGURATION = "configuration"  # stop before any test (exit 4), whatever the fallback policy
+TRANSIENT = "transient"  # passes with time: the fallback policy decides
+
+# Stable reason codes. SQLite: missing, open_failed, permission, corrupt,
+# incompatible_schema, foreign_db, lock_timeout, io, db_error. PostgreSQL adds:
+REASON_CODES = (
+    "missing",
+    "open_failed",
+    "permission",
+    "corrupt",
+    "incompatible_schema",
+    "foreign_db",
+    "lock_timeout",
+    "io",
+    "db_error",
+    "driver_missing",  # the PostgreSQL driver (psycopg) is not installed
+    "config",  # no or malformed libpq service entry
+    "auth",  # credentials refused
+    "read_only",  # the write service does not accept writes
+    "identity",  # reader and writer, or server and client files, disagree on the database
+    "unreachable",  # no answer within the bound, or an error that passes with time
+    "replay_conflict",  # a standby cancelled a read that conflicted with replay
+    "no_reader",  # the main is unreachable and no copy may select alone
+    "writes_off",  # the run's writes are off (the reason is in the detail)
+    "unsupported",  # an operation the backend does not offer
+)
+
+
 class DbError(TestmonDbException):
     """A database problem, classified so callers can apply the fallback policy and report it.
 
-    reason_code is one of: missing, open_failed, permission, corrupt, incompatible_schema,
-    foreign_db,
-    lock_timeout, io, db_error.
+    reason_code is one of REASON_CODES; kind is CONFIGURATION, TRANSIENT or None (see above).
     """
 
-    def __init__(self, reason_code, detail):
+    def __init__(self, reason_code, detail, kind=None):
         super().__init__(f"{reason_code}: {detail}")
         self.reason_code = reason_code
         self.detail = detail
+        self.kind = kind
 
     @classmethod
     def from_sqlite(cls, exc):
@@ -131,8 +160,11 @@ def _is_busy(exc):
 _commits = {"observations": 0}
 
 
-def _fault(point):
-    """Fault injection for tests: TESTMON_FAULT_INJECT=point[:raise|:exit][,point...]."""
+def _fault(point, error_type=sqlite3.OperationalError):
+    """Fault injection for tests: TESTMON_FAULT_INJECT=point[:raise|:exit][,point...].
+
+    raise raises error_type, the driver's error of the calling backend.
+    """
     spec = os.environ.get("TESTMON_FAULT_INJECT")
     if not spec:
         return
@@ -141,7 +173,7 @@ def _fault(point):
         if name != point:
             continue
         if action == "raise":
-            raise sqlite3.OperationalError(f"injected fault at {point}")
+            raise error_type(f"injected fault at {point}")
         sys.stderr.flush()
         os._exit(17)  # pylint: disable=protected-access
 
@@ -315,6 +347,29 @@ def deps_hash(deps):
     return hsh.digest()
 
 
+def observations_from_upstream(tests_deps_n_outcomes):
+    """[ObservationInput] of {test: {"deps": [{filename, method_checksums, fsha}], ...}}."""
+    observations = []
+    for test_name, deps_n_outcomes in tests_deps_n_outcomes.items():
+        deps = tuple(
+            DepInput(
+                record["filename"],
+                checksums_to_blob(record["method_checksums"]),
+                record.get("fsha"),
+            )
+            for record in deps_n_outcomes["deps"]
+        )
+        observations.append(
+            ObservationInput(
+                test_name,
+                deps,
+                bool(deps_n_outcomes.get("failed")),
+                deps_n_outcomes.get("duration"),
+            )
+        )
+    return observations
+
+
 def _remove_database_files(path):
     for candidate in (path, path + "-wal", path + "-shm"):
         try:
@@ -328,13 +383,38 @@ def _remove_database_files(path):
 # --------------------------------------------------------------------------------------
 
 
-def open_database(location, *, readonly=False, timeout=DEFAULT_TIMEOUT, create=False):
+def open_database(
+    location,
+    *,
+    readonly=False,
+    timeout=DEFAULT_TIMEOUT,
+    create=False,
+    standby_max_age=None,
+):
     """The one way a caller gets storage: a Storage for the resolved DbLocation.
 
-    location.shared decides how the database is treated: a shared one must exist (unless
-    create) in a private location and is never modified when it is foreign or cannot be
-    migrated; a private one is recreated instead. Raises DbError.
+    A path is the SQLite backend. location.shared decides how it is treated: a shared one
+    must exist (unless create) in a private location and is never modified when it is
+    foreign or cannot be migrated; a private one is recreated instead.
+
+    A service locator (location.service) is the PostgreSQL backend (testmon.pg): reads from
+    the local copy when it may select, writes to the main. standby_max_age (hours, default
+    testmon.config.DEFAULT_STANDBY_MAX_AGE_HOURS) bounds how old a copy may be to select
+    while the main is unreachable. readonly opens only the read service, and timeout is then
+    one deadline for the whole open and every later read (C7); otherwise it bounds a write.
+
+    Raises DbError.
     """
+    if getattr(location, "service", None):
+        from testmon import pg  # pylint: disable=import-outside-toplevel
+
+        return pg.open_postgres(
+            location,
+            readonly=readonly,
+            timeout=timeout,
+            create=create,
+            standby_max_age=standby_max_age,
+        )
     return DB(
         location.path,
         readonly=readonly,
@@ -383,10 +463,19 @@ class Storage(abc.ABC):  # pylint: disable=too-many-public-methods
 
     Every method raises DbError on a database problem. file_created is True when opening
     created the database. Rows returned by observations_of() and observation_deps() are
-    indexed by column name.
+    indexed by column name and by position.
     """
 
     file_created = False
+
+    def routing_info(self):
+        """Where reads and writes go, for the header and the report; None for one file."""
+        return None
+
+    def run_selection(self, compute):
+        """compute() (one complete selection over selection_reads()), retried as the
+        backend's routing allows; only a completed result is returned."""
+        return compute()
 
     @abc.abstractmethod
     def close(self):
@@ -642,6 +731,8 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
         self.datafile = os.fspath(datafile)
         self._create = create
         self._readonly = readonly
+        # read-only: timeout is one deadline from the open through newest_durations (C7)
+        self._deadline = time.monotonic() + timeout if readonly else None
         self.shared = shared
         self.timeout = timeout
         self.con = None
@@ -1209,25 +1300,11 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
     def insert_test_file_fps(self, tests_deps_n_outcomes, exec_id=None, supersede=None):
         """Upstream-format adapter: {test: {"deps": [{filename, method_checksums, fsha}], ...}}."""
         assert exec_id
-        observations = []
-        for test_name, deps_n_outcomes in tests_deps_n_outcomes.items():
-            deps = tuple(
-                DepInput(
-                    record["filename"],
-                    checksums_to_blob(record["method_checksums"]),
-                    record.get("fsha"),
-                )
-                for record in deps_n_outcomes["deps"]
-            )
-            observations.append(
-                ObservationInput(
-                    test_name,
-                    deps,
-                    bool(deps_n_outcomes.get("failed")),
-                    deps_n_outcomes.get("duration"),
-                )
-            )
-        return self.record_observations(exec_id, observations, supersede=supersede)
+        return self.record_observations(
+            exec_id,
+            observations_from_upstream(tests_deps_n_outcomes),
+            supersede=supersede,
+        )
 
     def record_selection_side_effects(self, new_memo, used_observation_ids):
         """Persist fp_match results computed during selection and bump last_used_at."""
@@ -1307,17 +1384,31 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
         }
 
     def newest_durations(self, names):
-        rows = self._read(
-            """
-            SELECT test_name, duration FROM (
-                SELECT test_name, duration, ROW_NUMBER() OVER (
-                    PARTITION BY test_name ORDER BY last_seen_at DESC, id DESC) AS rn
-                FROM observation WHERE duration IS NOT NULL
-                AND test_name IN (SELECT value FROM json_each(?)))
-            WHERE rn = 1
-            """,
-            (json.dumps(sorted(set(names))),),
-        )
+        """On a read-only database, within the deadline the open started (C7)."""
+        deadline = self._deadline
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DbError("lock_timeout", "no time left before the deadline")
+            self.con.execute(f"PRAGMA busy_timeout = {max(1, int(remaining * 1000))}")
+            self.con.set_progress_handler(
+                lambda: 1 if time.monotonic() > deadline else 0, 1000
+            )
+        try:
+            rows = self._read(
+                """
+                SELECT test_name, duration FROM (
+                    SELECT test_name, duration, ROW_NUMBER() OVER (
+                        PARTITION BY test_name ORDER BY last_seen_at DESC, id DESC) AS rn
+                    FROM observation WHERE duration IS NOT NULL
+                    AND test_name IN (SELECT value FROM json_each(?)))
+                WHERE rn = 1
+                """,
+                (json.dumps(sorted(set(names))),),
+            )
+        finally:
+            if deadline is not None and self.con is not None:
+                self.con.set_progress_handler(None, 0)
         return {row["test_name"]: row["duration"] for row in rows}
 
     def filenames(self, exec_id):
