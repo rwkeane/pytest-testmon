@@ -172,32 +172,16 @@ def compute_selection(  # pylint: disable=too-many-locals,too-many-statements
     start = time.perf_counter()
     pkey = pkey or dbmod.parser_key()
     result = SelectionResult()
-    with database.read_snapshot() as con:
-        fps = con.execute(
-            "SELECT id, filename, checksums FROM dep_fp WHERE id IN ("
-            " SELECT od.fp_id FROM observation_dep od JOIN observation o "
-            " ON o.id = od.observation_id WHERE o.env_id = ?)",
-            (env_id,),
-        ).fetchall()
+    with database.selection_reads() as reads:
+        fps = reads.fingerprints(env_id)
         filenames = sorted({row[1] for row in fps})
         current = {}
         for filename in filenames:
             module = source_tree.get_file(filename)
             current[filename] = module.fs_fsha if module else None
-        con.execute("DELETE FROM temp.cur_file")
-        con.executemany(
-            "INSERT INTO temp.cur_file (filename, fsha) VALUES (?, ?)",
-            [(name, fsha) for name, fsha in current.items() if fsha],
+        memo = reads.fingerprint_memo(
+            {name: fsha for name, fsha in current.items() if fsha}, pkey
         )
-        memo = {
-            row[0]: row[1]
-            for row in con.execute(
-                "SELECT m.fp_id, m.valid FROM fp_match m JOIN dep_fp f ON f.id = m.fp_id "
-                "JOIN temp.cur_file c ON c.filename = f.filename AND c.fsha = m.fsha "
-                "WHERE m.parser_key = ?",
-                (pkey,),
-            )
-        }
         valid_fp_ids = []
         invalid_cause = {}
         for fp_id, filename, blob in fps:
@@ -216,33 +200,15 @@ def compute_selection(  # pylint: disable=too-many-locals,too-many-statements
             else:
                 invalid_cause[fp_id] = MISMATCH
 
-        con.execute("DELETE FROM temp.valid_fp")
-        con.executemany(
-            "INSERT INTO temp.valid_fp (id) VALUES (?)", [(i,) for i in valid_fp_ids]
-        )
         rows_by_test = defaultdict(list)
-        for row in con.execute(
-            "SELECT id, test_name, failed, duration, superseded, last_seen_at "
-            "FROM observation WHERE env_id = ?",
-            (env_id,),
-        ):
+        for row in reads.observations(env_id):
             rows_by_test[row[1]].append(
                 ObservationRow(
                     row[0], row[1], bool(row[2]), row[3], bool(row[4]), row[5]
                 )
             )
         # every dependency present and valid; dep_count guards against partial data
-        valid_obs = {
-            row[0]
-            for row in con.execute(
-                "SELECT o.id FROM observation o "
-                "JOIN observation_dep od ON od.observation_id = o.id "
-                "LEFT JOIN temp.valid_fp v ON v.id = od.fp_id "
-                "WHERE o.env_id = ? GROUP BY o.id "
-                "HAVING count(*) = o.dep_count AND count(v.id) = o.dep_count",
-                (env_id,),
-            )
-        }
+        valid_obs = reads.valid_observation_ids(env_id, valid_fp_ids)
 
         # explanations: the first invalid dependency of the newest invalid observation
         unexplained = []
@@ -254,16 +220,7 @@ def compute_selection(  # pylint: disable=too-many-locals,too-many-statements
                     unexplained.append(newest(invalid).id)
         explanation = {}
         if unexplained:
-            con.execute("DELETE FROM temp.obs_ids")
-            con.executemany(
-                "INSERT INTO temp.obs_ids (id) VALUES (?)", [(i,) for i in unexplained]
-            )
-            for obs_id, fp_id, filename in con.execute(
-                "SELECT od.observation_id, f.id, f.filename FROM observation_dep od "
-                "JOIN dep_fp f ON f.id = od.fp_id "
-                "WHERE od.observation_id IN (SELECT id FROM temp.obs_ids) "
-                "ORDER BY od.observation_id, f.filename"
-            ):
+            for obs_id, fp_id, filename in reads.observation_dep_files(unexplained):
                 if obs_id not in explanation and fp_id in invalid_cause:
                     explanation[obs_id] = InvalidDep(filename, invalid_cause[fp_id])
 
@@ -288,13 +245,13 @@ def compute_selection(  # pylint: disable=too-many-locals,too-many-statements
 
         if use_snapshots:
             result.ignorable_files = _ignorable_files(
-                con, env_id, source_tree, result, context_files
+                reads, env_id, source_tree, result, context_files
             )
     result.elapsed = time.perf_counter() - start
     return result
 
 
-def _ignorable_files(con, env_id, source_tree, result, context_files):
+def _ignorable_files(reads, env_id, source_tree, result, context_files):
     """Test files whose every test (per a snapshot of the same context) is deselectable."""
     deselectable = result.deselectable
     candidates = sorted({home_file(name) for name in deselectable})
@@ -307,20 +264,8 @@ def _ignorable_files(con, env_id, source_tree, result, context_files):
             keys[filename] = ctx
     if not keys:
         return {}
-    con.execute("DELETE FROM temp.snap_keys")
-    con.executemany(
-        "INSERT INTO temp.snap_keys (filename, context_hash) VALUES (?, ?)",
-        keys.items(),
-    )
-    import json  # pylint: disable=import-outside-toplevel
-
     ignorable = {}
-    for filename, names_json in con.execute(
-        "SELECT s.filename, s.test_names FROM collection_snapshot s JOIN temp.snap_keys k "
-        "ON k.filename = s.filename AND k.context_hash = s.context_hash WHERE s.env_id = ?",
-        (env_id,),
-    ):
-        names = json.loads(names_json)
+    for filename, names in reads.collection_snapshots(env_id, keys):
         if names and all(name in deselectable for name in names):
             ignorable[filename] = names
     return ignorable

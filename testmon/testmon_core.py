@@ -198,11 +198,8 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             self.db = None
         else:
             self.db_location = db_location or resolve_db_location(rootdir)
-            self.db = db.DB(
-                self.db_location.path,
-                readonly=readonly,
-                shared=self.db_location.shared,
-                timeout=timeout,
+            self.db = db.open_database(
+                self.db_location, readonly=readonly, timeout=timeout
             )
 
         # Initialize instance variables (will be set by init methods)
@@ -353,7 +350,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
 
     @property
     def new_db(self):
-        if isinstance(self.db, db.DB):
+        if isinstance(self.db, db.Storage):
             return self.db.file_created
         return False
 

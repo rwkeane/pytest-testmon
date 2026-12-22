@@ -7,6 +7,7 @@ import textwrap
 import pytest
 
 from testmon import db as dbmod
+from testmon.config import DbLocation
 from testmon.db import DB, DbError
 from tests.unit.dbhelpers import dep, new_db, observation
 
@@ -371,6 +372,19 @@ class TestSchema:
                 database.con.execute("PRAGMA user_version").fetchone()[0]
                 == dbmod.DATA_VERSION
             )
+
+    def test_factory_keeps_shared_and_private_behaviour(self, tmp_path):
+        path = tmp_path / "s" / ".testmondata"
+        path.parent.mkdir(mode=0o700)
+        upstream_v15(str(path))
+        before = path.read_bytes()
+        with pytest.raises(DbError) as excinfo:
+            dbmod.open_database(DbLocation(str(path), True, "cli"), create=True)
+        assert excinfo.value.reason_code == "foreign_db"
+        assert path.read_bytes() == before
+        with dbmod.open_database(DbLocation(str(path), False, "default")) as database:
+            assert database.file_created
+            assert database.schema_version() == dbmod.DATA_VERSION
 
     def test_newer_incompatible_schema_is_refused(self, tmp_path):
         path = tmp_path / "s" / "db.sqlite"

@@ -2,7 +2,6 @@ import ast
 import textwrap
 import zlib
 from functools import lru_cache
-import sqlite3
 import hashlib
 from pathlib import Path
 from typing import Optional, Union
@@ -39,10 +38,10 @@ def methods_to_checksums(blocks) -> [int]:
     return checksums
 
 
-def checksums_to_blob(checksums: [int]) -> sqlite3.Binary:
+def checksums_to_blob(checksums: [int]) -> memoryview:
     blob = array(CHECKUMS_ARRAY_TYPE, checksums)
     data = blob.tobytes()
-    return sqlite3.Binary(data)
+    return memoryview(data)
 
 
 def blob_to_checksums(blob):

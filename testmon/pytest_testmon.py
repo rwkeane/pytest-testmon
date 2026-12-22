@@ -4,7 +4,6 @@ Main module of testmon pytest plugin.
 """
 
 import os
-import sqlite3
 import time
 
 from collections import defaultdict
@@ -504,8 +503,6 @@ def pytest_configure(config):
             pytest.exit(str(error))
         except db.DbError as error:
             handle_db_failure(config, error)
-        except sqlite3.Error as error:
-            handle_db_failure(config, db.DbError.from_sqlite(error))
 
 
 def pytest_report_header(config):

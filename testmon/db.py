@@ -1,11 +1,16 @@
-"""SQLite storage for testmon: shared between checkouts and processes, multi-version.
+"""Storage for testmon: shared between checkouts and processes, multi-version.
 
 One database can serve every checkout, branch and agent on a machine. Each test can have
 many *observations* (the set of fingerprinted code blocks one execution covered, plus its
 outcome); an observation is reused wherever its fingerprints still match the source,
 regardless of the path, branch or commit that produced it. See docs/shared-db.md.
 
-Concurrency rules followed throughout this module:
+Callers get storage only from open_database(), and use only the methods of Storage (and,
+for selection, of SelectionReads). Outside a backend's module nothing issues SQL, imports a
+database driver or touches a connection, and errors leave a backend only as DbError. This
+module also holds the SQLite backend, DB.
+
+Concurrency rules followed throughout the SQLite backend:
 
 * connections are never shared between processes; transactions are explicit
   (``isolation_level=None``), writes always start with ``BEGIN IMMEDIATE`` so a read lock is
@@ -14,6 +19,7 @@ Concurrency rules followed throughout this module:
 * row ids are never cached across transactions (garbage collection may delete rows between).
 """
 
+import abc
 import hashlib
 import json
 import os
@@ -317,8 +323,313 @@ def _remove_database_files(path):
             pass
 
 
-class DB:  # pylint: disable=too-many-public-methods
-    """A connection to a testmon database (one per process, never shared)."""
+# --------------------------------------------------------------------------------------
+# The storage interface
+# --------------------------------------------------------------------------------------
+
+
+def open_database(location, *, readonly=False, timeout=DEFAULT_TIMEOUT, create=False):
+    """The one way a caller gets storage: a Storage for the resolved DbLocation.
+
+    location.shared decides how the database is treated: a shared one must exist (unless
+    create) in a private location and is never modified when it is foreign or cannot be
+    migrated; a private one is recreated instead. Raises DbError.
+    """
+    return DB(
+        location.path,
+        readonly=readonly,
+        shared=location.shared,
+        timeout=timeout,
+        create=create,
+    )
+
+
+class SelectionReads(abc.ABC):
+    """Selection's reads (testmon.selection.compute_selection), from one consistent snapshot.
+
+    Every input is a parameter: none of them writes anything, so a server that takes no
+    writes can answer them. A method returning rows may return an iterator; the caller
+    consumes it inside the snapshot, before the next read. Raises DbError.
+    """
+
+    @abc.abstractmethod
+    def fingerprints(self, env_id):
+        """[(fp_id, filename, checksums)] of every dependency of env_id's observations."""
+
+    @abc.abstractmethod
+    def fingerprint_memo(self, fshas, pkey):
+        """{fp_id: valid} recorded for each filename at its content fshas[filename]."""
+
+    @abc.abstractmethod
+    def observations(self, env_id):
+        """[(id, test_name, failed, duration, superseded, last_seen_at)] of env_id."""
+
+    @abc.abstractmethod
+    def valid_observation_ids(self, env_id, valid_fp_ids):
+        """Ids of env_id's observations with all dep_count dependencies in valid_fp_ids."""
+
+    @abc.abstractmethod
+    def observation_dep_files(self, observation_ids):
+        """[(observation_id, fp_id, filename)], ordered by observation_id, then filename."""
+
+    @abc.abstractmethod
+    def collection_snapshots(self, env_id, context_hashes):
+        """[(filename, [test names])] of env_id's snapshots of each filename taken in
+        the context context_hashes[filename]."""
+
+
+class Storage(abc.ABC):  # pylint: disable=too-many-public-methods
+    """A testmon database, as open_database() returns it (one per process, never shared).
+
+    Every method raises DbError on a database problem. file_created is True when opening
+    created the database. Rows returned by observations_of() and observation_deps() are
+    indexed by column name.
+    """
+
+    file_created = False
+
+    @abc.abstractmethod
+    def close(self):
+        """Release the connection(s); idempotent."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    # ---------------------------------------------------------------- metadata
+
+    @abc.abstractmethod
+    def schema_version(self):
+        """The schema version of the database."""
+
+    @abc.abstractmethod
+    def write_attribute(self, attribute, data, exec_id=None):
+        """Store data (JSON) under attribute."""
+
+    @abc.abstractmethod
+    def fetch_attribute(self, attribute, default=None, exec_id=None):
+        """The data stored under attribute, or default."""
+
+    @abc.abstractmethod
+    def increment_attributes(self, attributes_to_increment, exec_id=None):
+        """Add each value to its numeric attribute, atomically."""
+
+    @abc.abstractmethod
+    def fetch_saving_totals(self, select):
+        """(time_saved, time_all, tests_saved, tests_all), potential ones unless select."""
+
+    # ---------------------------------------------------------------- environments, sessions
+
+    @abc.abstractmethod
+    def initiate_execution(
+        self,
+        environment_name,
+        system_packages,
+        python_version,
+        execution_metadata=None,
+        project="",
+    ):
+        """{"exec_id", "filenames", "packages_changed"} of the environment (created if new)."""
+
+    @abc.abstractmethod
+    def environment_ids(self, name):
+        """Ids of the environments called name."""
+
+    @abc.abstractmethod
+    def start_session(self, env_id, select, collect, rootdir_hash=None, git_head=None):
+        """Record a running session; returns its id."""
+
+    @abc.abstractmethod
+    def finish_session(self, session_id, status="finished", **counters):
+        """Record the end of a session, with its counters."""
+
+    @abc.abstractmethod
+    def session_counts(self):
+        """[{"status": status, "n": number of sessions}]."""
+
+    # ---------------------------------------------------------------- observations
+
+    @abc.abstractmethod
+    def insert_test_file_fps(self, tests_deps_n_outcomes, exec_id=None, supersede=None):
+        """Store a batch of observations atomically; returns the number stored."""
+
+    @abc.abstractmethod
+    def record_selection_side_effects(self, new_memo, used_observation_ids):
+        """Store fingerprint matches computed during selection; mark observations used."""
+
+    @abc.abstractmethod
+    def record_collection_snapshots(self, env_id, snapshots):
+        """snapshots: [(filename, context_hash, [test names])]."""
+
+    @abc.abstractmethod
+    def selection_reads(self):
+        """Context manager: a SelectionReads over one consistent snapshot."""
+
+    @abc.abstractmethod
+    def all_test_executions(self, exec_id):
+        """Newest observation per test: {test_name: {duration, failed, forced}}."""
+
+    @abc.abstractmethod
+    def newest_durations(self, names):
+        """{test name: duration of its newest observation that has one, any environment}."""
+
+    @abc.abstractmethod
+    def observations_of(self, test_name, exec_id=None):
+        """Observations of one test (all environments unless exec_id), newest first."""
+
+    @abc.abstractmethod
+    def observation_deps(self, observation_id):
+        """(id, filename, checksums) of each dependency of an observation, by filename."""
+
+    # ---------------------------------------------------------------- maintenance
+
+    @abc.abstractmethod
+    def migrate(self):
+        """Apply pending schema migrations; returns the versions applied."""
+
+    @abc.abstractmethod
+    def maybe_gc(self, interval_hours=DEFAULT_GC_INTERVAL_HOURS, **policy):
+        """gc() unless one ran within interval_hours; returns its stats or None."""
+
+    @abc.abstractmethod
+    def gc(
+        self,
+        retention_days=DEFAULT_RETENTION_DAYS,
+        max_versions=DEFAULT_MAX_VERSIONS,
+        aggressive=False,
+    ):
+        """Bounded-growth cleanup; returns {what: number removed}."""
+
+    @abc.abstractmethod
+    def checkpoint(self, mode="TRUNCATE"):
+        """(busy, log frames, checkpointed frames)."""
+
+    @abc.abstractmethod
+    def integrity_check(self):
+        """["ok"], or the problems found."""
+
+    @abc.abstractmethod
+    def backup(self, dest_path):
+        """Consistent online copy to dest_path."""
+
+    @abc.abstractmethod
+    def table_counts(self):
+        """{table: row count}."""
+
+
+def restore_file(path, src_path, timeout=60):
+    """Replace the content of the SQLite database at path with src_path's (backup API).
+
+    The target is not opened as a testmon database: it may be damaged. Raises DbError.
+    """
+    try:
+        target = sqlite3.connect(path, timeout=timeout)
+        try:
+            source = sqlite3.connect(
+                f"file:{os.path.abspath(src_path)}?mode=ro", uri=True
+            )
+            try:
+                source.backup(target)
+            finally:
+                source.close()
+        finally:
+            target.close()
+    except sqlite3.DatabaseError as exc:
+        raise DbError.from_sqlite(exc) from exc
+
+
+# --------------------------------------------------------------------------------------
+# The SQLite backend
+# --------------------------------------------------------------------------------------
+
+
+class _SqliteSelectionReads(SelectionReads):
+    """SelectionReads inside DB.read_snapshot(); passes sets through temp tables."""
+
+    def __init__(self, con):
+        self.con = con
+
+    def fingerprints(self, env_id):
+        return self.con.execute(
+            "SELECT id, filename, checksums FROM dep_fp WHERE id IN ("
+            " SELECT od.fp_id FROM observation_dep od JOIN observation o "
+            " ON o.id = od.observation_id WHERE o.env_id = ?)",
+            (env_id,),
+        ).fetchall()
+
+    def fingerprint_memo(self, fshas, pkey):
+        self.con.execute("DELETE FROM temp.cur_file")
+        self.con.executemany(
+            "INSERT INTO temp.cur_file (filename, fsha) VALUES (?, ?)", fshas.items()
+        )
+        return {
+            row[0]: row[1]
+            for row in self.con.execute(
+                "SELECT m.fp_id, m.valid FROM fp_match m JOIN dep_fp f ON f.id = m.fp_id "
+                "JOIN temp.cur_file c ON c.filename = f.filename AND c.fsha = m.fsha "
+                "WHERE m.parser_key = ?",
+                (pkey,),
+            )
+        }
+
+    def observations(self, env_id):
+        return self.con.execute(
+            "SELECT id, test_name, failed, duration, superseded, last_seen_at "
+            "FROM observation WHERE env_id = ?",
+            (env_id,),
+        )
+
+    def valid_observation_ids(self, env_id, valid_fp_ids):
+        self.con.execute("DELETE FROM temp.valid_fp")
+        self.con.executemany(
+            "INSERT INTO temp.valid_fp (id) VALUES (?)", [(i,) for i in valid_fp_ids]
+        )
+        # every dependency present and valid; dep_count guards against partial data
+        return {
+            row[0]
+            for row in self.con.execute(
+                "SELECT o.id FROM observation o "
+                "JOIN observation_dep od ON od.observation_id = o.id "
+                "LEFT JOIN temp.valid_fp v ON v.id = od.fp_id "
+                "WHERE o.env_id = ? GROUP BY o.id "
+                "HAVING count(*) = o.dep_count AND count(v.id) = o.dep_count",
+                (env_id,),
+            )
+        }
+
+    def observation_dep_files(self, observation_ids):
+        self.con.execute("DELETE FROM temp.obs_ids")
+        self.con.executemany(
+            "INSERT INTO temp.obs_ids (id) VALUES (?)", [(i,) for i in observation_ids]
+        )
+        return self.con.execute(
+            "SELECT od.observation_id, f.id, f.filename FROM observation_dep od "
+            "JOIN dep_fp f ON f.id = od.fp_id "
+            "WHERE od.observation_id IN (SELECT id FROM temp.obs_ids) "
+            "ORDER BY od.observation_id, f.filename"
+        )
+
+    def collection_snapshots(self, env_id, context_hashes):
+        self.con.execute("DELETE FROM temp.snap_keys")
+        self.con.executemany(
+            "INSERT INTO temp.snap_keys (filename, context_hash) VALUES (?, ?)",
+            context_hashes.items(),
+        )
+        return (
+            (filename, json.loads(names_json))
+            for filename, names_json in self.con.execute(
+                "SELECT s.filename, s.test_names FROM collection_snapshot s "
+                "JOIN temp.snap_keys k ON k.filename = s.filename "
+                "AND k.context_hash = s.context_hash WHERE s.env_id = ?",
+                (env_id,),
+            )
+        )
+
+
+class DB(Storage):  # pylint: disable=too-many-public-methods
+    """The SQLite backend: a connection to a testmon database (one per process)."""
 
     def __init__(
         self,
@@ -594,6 +905,11 @@ class DB:  # pylint: disable=too-many-public-methods
                     except sqlite3.Error:
                         pass
 
+    @contextmanager
+    def selection_reads(self):
+        with self.read_snapshot() as con:
+            yield _SqliteSelectionReads(con)
+
     def _read(self, sql, params=()):
         try:
             return self.con.execute(sql, params).fetchall()
@@ -601,6 +917,9 @@ class DB:  # pylint: disable=too-many-public-methods
             raise DbError.from_sqlite(exc) from exc
 
     # ---------------------------------------------------------------- metadata
+
+    def schema_version(self):
+        return self.con.execute("PRAGMA user_version").fetchone()[0]
 
     def write_attribute(self, attribute, data, exec_id=None):
         key = f"{exec_id}:{attribute}"
@@ -709,6 +1028,14 @@ class DB:  # pylint: disable=too-many-public-methods
             "packages_changed": packages_changed,
         }
 
+    def environment_ids(self, name):
+        return {
+            row[0]
+            for row in self.con.execute(
+                "SELECT id FROM environment WHERE name = ?", (name,)
+            )
+        }
+
     # ---------------------------------------------------------------- sessions
 
     def start_session(self, env_id, select, collect, rootdir_hash=None, git_head=None):
@@ -754,6 +1081,14 @@ class DB:  # pylint: disable=too-many-public-methods
             )
 
         self._write(body)
+
+    def session_counts(self):
+        return [
+            dict(row)
+            for row in self.con.execute(
+                "SELECT status, count(*) AS n FROM session GROUP BY status"
+            )
+        ]
 
     def mark_stale_sessions(self):
         """Mark sessions of processes that died without finishing (kill -9) as interrupted."""
@@ -972,6 +1307,20 @@ class DB:  # pylint: disable=too-many-public-methods
             }
             for row in rows
         }
+
+    def newest_durations(self, names):
+        rows = self._read(
+            """
+            SELECT test_name, duration FROM (
+                SELECT test_name, duration, ROW_NUMBER() OVER (
+                    PARTITION BY test_name ORDER BY last_seen_at DESC, id DESC) AS rn
+                FROM observation WHERE duration IS NOT NULL
+                AND test_name IN (SELECT value FROM json_each(?)))
+            WHERE rn = 1
+            """,
+            (json.dumps(sorted(set(names))),),
+        )
+        return {row["test_name"]: row["duration"] for row in rows}
 
     def filenames(self, exec_id):
         rows = self._read(

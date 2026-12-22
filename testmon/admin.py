@@ -22,13 +22,12 @@ import argparse
 import json
 import os
 import shutil
-import sqlite3
 import sys
 import tempfile
 
 from testmon import db as dbmod
 from testmon import selection
-from testmon.config import read_project_ini, resolve_db_location
+from testmon.config import DbLocation, read_project_ini, resolve_db_location
 from testmon.process_code import blob_to_checksums
 from testmon.testmon_core import SourceTree
 
@@ -36,17 +35,21 @@ from testmon.testmon_core import SourceTree
 def resolve(args):
     rootdir = os.path.abspath(args.rootdir)
     if args.db:
-        return os.path.abspath(os.path.expanduser(args.db)), True
+        return DbLocation(os.path.abspath(os.path.expanduser(args.db)), True, "cli")
     ini = read_project_ini(rootdir)
-    location = resolve_db_location(rootdir, ini_value=ini.get("testmon_shared_db"))
-    return location.path, location.shared
+    return resolve_db_location(rootdir, ini_value=ini.get("testmon_shared_db"))
 
 
 def open_db(args):
-    path, shared = resolve(args)
-    if not os.path.exists(path):
-        raise SystemExit(f"testmon-admin: no database at {path}")
-    return dbmod.DB(path, shared=shared)
+    location = resolve(args)
+    if not os.path.exists(location.path):
+        raise SystemExit(f"testmon-admin: no database at {location.path}")
+    return dbmod.open_database(location)
+
+
+def open_file_readonly(path):
+    """A database file named on the command line (backup, restore), read-only."""
+    return dbmod.open_database(DbLocation(path, False, "cli"), readonly=True)
 
 
 def emit(args, data, text=None):
@@ -57,10 +60,11 @@ def emit(args, data, text=None):
 
 
 def cmd_init(args):
-    path, shared = resolve(args)
+    location = resolve(args)
+    path = location.path
     existed = os.path.exists(path) and os.path.getsize(path) > 0
-    with dbmod.DB(path, shared=shared, create=True) as database:
-        version = database.con.execute("PRAGMA user_version").fetchone()[0]
+    with dbmod.open_database(location, create=True) as database:
+        version = database.schema_version()
     state = "already existed" if existed else "created"
     emit(
         args,
@@ -78,15 +82,10 @@ def cmd_stats(args):
             for suffix in ("", "-wal", "-shm")
             if os.path.exists(database.datafile + suffix)
         }
-        sessions = [
-            dict(row)
-            for row in database.con.execute(
-                "SELECT status, count(*) AS n FROM session GROUP BY status"
-            )
-        ]
+        sessions = database.session_counts()
         data = {
             "path": database.datafile,
-            "schema_version": database.con.execute("PRAGMA user_version").fetchone()[0],
+            "schema_version": database.schema_version(),
             "counts": counts,
             "bytes": sizes,
             "sessions": sessions,
@@ -136,7 +135,7 @@ def cmd_checkpoint(args):
 def cmd_backup(args):
     with open_db(args) as database:
         database.backup(args.dest)
-    with dbmod.DB(args.dest, readonly=True) as copy:
+    with open_file_readonly(args.dest) as copy:
         result = copy.integrity_check()
     ok = result == ["ok"]
     emit(
@@ -148,26 +147,16 @@ def cmd_backup(args):
 
 
 def cmd_restore(args):
-    path, _ = resolve(args)
-    with dbmod.DB(args.src, readonly=True) as source:
+    path = resolve(args).path
+    with open_file_readonly(args.src) as source:
         if source.integrity_check() != ["ok"]:
             raise SystemExit(f"testmon-admin: {args.src} fails integrity_check")
     try:
-        target = sqlite3.connect(path, timeout=60)
-        try:
-            source = sqlite3.connect(
-                f"file:{os.path.abspath(args.src)}?mode=ro", uri=True
-            )
-            try:
-                source.backup(target)
-            finally:
-                source.close()
-        finally:
-            target.close()
-    except sqlite3.DatabaseError as exc:
+        dbmod.restore_file(path, args.src)
+    except dbmod.DbError as exc:
         if not args.force:
             raise SystemExit(
-                f"testmon-admin: cannot restore into {path} ({exc}); stop every pytest "
+                f"testmon-admin: cannot restore into {path} ({exc.detail}); stop every pytest "
                 "process using it and re-run with --force to replace the file"
             ) from exc
         directory = os.path.dirname(os.path.abspath(path))
@@ -188,12 +177,7 @@ def explain(database, nodeid, rootdir, env_name=None):
     tree = SourceTree(rootdir)
     env_ids = None
     if env_name is not None:
-        env_ids = {
-            row[0]
-            for row in database.con.execute(
-                "SELECT id FROM environment WHERE name = ?", (env_name,)
-            )
-        }
+        env_ids = database.environment_ids(env_name)
     observations = []
     for row in database.observations_of(nodeid):
         if env_ids is not None and row["env_id"] not in env_ids:
