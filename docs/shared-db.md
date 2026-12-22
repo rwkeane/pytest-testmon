@@ -110,6 +110,23 @@ Branch names, commit SHAs, mtimes and checkout paths play no part, which has the
 * A clone at a different path, a worktree, a symlinked checkout and a plain copy without
   `.git` all reuse each other's records.
 
+**Environments.** Observations are kept per environment: the project (`project`), the
+environment name (`--testmon-env`, default `default`) and the Python version. Installed
+packages are not part of it (upstream keys environments by them too). Upgrading,
+downgrading, adding or removing a package therefore reuses the environment and its records,
+and testmon does not notice the change. A test that depends on a package's version keeps
+its old result until its own code changes. Managing such a mismatch is the user's job:
+give configurations that must not share records their own `--testmon-env`, run
+`--testmon-noselect` after a change that matters, and rely on CI's full runs to catch what
+slips through. The `testmon_ignore_dependencies` ini option is still accepted, and has no
+effect. A new Python version starts a new environment with no records, and the run says
+that the Python version changed (the report's `environment.packages_changed`).
+
+A database written while packages were part of the identity holds one environment per
+package list. The first run of a (project, name, Python version) that has no environment
+of the new form adopts the newest of them (the highest id), records included. The others
+are no longer used, and `gc` removes them once their observations pass `retention_days`.
+
 Whole test files are skipped at collection when every test that file produced last time
 (recorded per file content, conftest.py files on its path and pytest config) is deselected.
 Otherwise the file is collected and individual tests are deselected.
@@ -286,7 +303,8 @@ run `testmon-admin init` again, and pay one round of re-collection. Nothing else
 
 What is not tracked: code executed at collection time (except that conftest.py and pytest
 config changes force re-collection of the files they govern), non-Python inputs (data files,
-environment variables, CLI flags of custom conftest options), native code, and anything
+environment variables, CLI flags of custom conftest options), installed packages and their
+versions (this fork; see "Environments" above), native code, and anything
 outside the rootdir that coverage doesn't measure. Use `--testmon-env` for
 configuration-specific runs, and full runs (`--testmon-noselect`) when such inputs change.
 

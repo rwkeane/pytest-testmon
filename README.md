@@ -11,7 +11,9 @@ This fork stores many versions of each test's dependencies in a single SQLite da
 every clone, worktree, branch and agent on the machine can share. Records are reused wherever
 they still match the source, regardless of branch, commit or path. See
 [docs/shared-db.md](docs/shared-db.md) for setup (one line in conftest.py or the pytest config, plus `testmon-admin init`), behaviour, reports and
-maintenance. `--tmnet` is not supported.
+maintenance. `--tmnet` is not supported. Unlike upstream, installed packages are not part
+of an environment's identity: a package change reuses the records, and a mismatch is the
+user's to manage, with CI's full runs to catch it.
 
 The database can also be PostgreSQL, shared by several machines: a main server and a
 read-only copy on each machine (install `pytest-testmon[postgres]`, set

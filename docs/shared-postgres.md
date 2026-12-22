@@ -258,10 +258,11 @@ a stage when both hold:
   `{"python": "MAJOR.MINOR", ...}`;
 - it is not one of the interpreter's own site directories.
 
-**Environment identity.** The distributions whose files live in the stage, testmon and the
-driver, are left out of the environment's `system_packages`. A stage therefore leaves an
-environment's identity, and its records, as they were without it. A driver installed in
-the environment itself still counts.
+**Environment identity.** An environment is its project, its name and its Python version;
+installed packages are not part of it (`docs/shared-db.md`, "Environments"). A stage, the
+driver and any other package therefore leave an environment, and its records, as they were.
+A mismatch of installed packages between machines or runs is the user's to manage; CI's
+full runs catch what it breaks.
 
 **When the plugin stays inactive.** The plugin entry point registers no option and no hook
 in two cases:
@@ -309,6 +310,15 @@ database.
 fingerprint memo, and the collection snapshots. It keeps every id, then moves each id
 generator past the largest id it loaded. It does not copy sessions or the time-saved
 counters.
+
+**Environments keyed by packages.** A source written while installed packages were part of
+an environment's identity holds one environment per package list. The import collapses each
+(project, name, Python version) to its newest environment (the highest id): that one becomes
+the environment runs use, records included. An older one that already had the new form is
+renamed `(superseded <id>)` in its `system_packages`, so the keys stay unique. The others
+are no longer used, and `gc` removes them once their observations pass `retention_days`.
+Every other record is copied exactly. PostgreSQL adopts nothing at run time: in a database
+that older clients filled directly, a client of this version starts new environments.
 
 **All or nothing.** The load is one transaction on the main. A failure leaves the target as
 it was and exits 2.
