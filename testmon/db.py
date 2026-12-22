@@ -111,6 +111,7 @@ REASON_CODES = (
     "no_reader",  # the main is unreachable and no copy may select alone
     "writes_off",  # the run's writes are off (the reason is in the detail)
     "unsupported",  # an operation the backend does not offer
+    "not_empty",  # an import's target holds records (import-sqlite without --replace)
 )
 
 
@@ -330,6 +331,47 @@ TEMP_STATEMENTS = (
     "CREATE TEMP TABLE IF NOT EXISTS snap_keys "
     "(filename TEXT, context_hash TEXT, PRIMARY KEY (filename, context_hash))",
 )
+
+# The records `testmon-admin import-sqlite` copies, in load order (referenced tables first),
+# with the columns of each; sessions and counters are not copied.
+EXPORT_TABLES = (
+    (
+        "environment",
+        (
+            "id",
+            "project",
+            "name",
+            "system_packages",
+            "python_version",
+            "created_at",
+            "last_used_at",
+        ),
+    ),
+    ("dep_fp", ("id", "filename", "checksums")),
+    (
+        "observation",
+        (
+            "id",
+            "env_id",
+            "test_name",
+            "deps_hash",
+            "dep_count",
+            "failed",
+            "duration",
+            "superseded",
+            "created_at",
+            "last_seen_at",
+            "last_used_at",
+        ),
+    ),
+    ("observation_dep", ("observation_id", "fp_id")),
+    ("fp_match", ("fp_id", "fsha", "parser_key", "valid", "checked_at")),
+    (
+        "collection_snapshot",
+        ("env_id", "filename", "context_hash", "test_names", "recorded_at"),
+    ),
+)
+EXPORT_CHUNK = 20000
 
 DepInput = namedtuple("DepInput", "filename checksums fsha")
 """One dependency of an observation: filename, checksums blob (bytes), content fsha or None."""
@@ -1002,6 +1044,29 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
     def selection_reads(self):
         with self.read_snapshot() as con:
             yield _SqliteSelectionReads(con)
+
+    @contextmanager
+    def export_records(self):
+        """For an import into another backend: inside one read snapshot, yields
+        rows(table), an iterator over the tuples of EXPORT_TABLES' columns of table, read
+        in chunks (never a whole table in memory). Changes nothing."""
+        columns = dict(EXPORT_TABLES)
+
+        def rows(table):
+            cursor = self.con.cursor()
+            cursor.row_factory = None  # plain tuples
+            try:
+                cursor.execute(f"SELECT {', '.join(columns[table])} FROM {table}")
+                while True:
+                    chunk = cursor.fetchmany(EXPORT_CHUNK)
+                    if not chunk:
+                        return
+                    yield from chunk
+            finally:
+                cursor.close()
+
+        with self.read_snapshot():
+            yield rows
 
     def _read(self, sql, params=()):
         try:

@@ -166,6 +166,17 @@ TABLES = (
     "collection_snapshot",
     "session",
 )
+# tables whose ids come from an identity column: an import moves it past the ids it loads
+IDENTITY_TABLES = ("environment", "dep_fp", "observation", "session")
+# metadata an import with --replace keeps: the database's own, not the records' counters
+DATABASE_METADATA = (
+    "application",
+    "schema_version",
+    "compat_version",
+    "created_at",
+    "identity",
+)
+IMPORT_MAINTENANCE_WORK_MEM = "1GB"
 
 
 # ------------------------------------------------------------------------------------------
@@ -579,6 +590,7 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         self._identity = None
         self._writes_off = None  # (reason_code, detail): off for the rest of the run
         self._main_unreachable = None  # detail while the main is unreachable
+        self._reader_unreachable = None  # detail when the read service did not answer
         self._next_reconnect = 0.0
         self._standby_age = None
         self._selected_alone = False
@@ -812,6 +824,7 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
             reader.close()
             if exc.kind == CONFIGURATION:
                 raise
+            self._reader_unreachable = exc.detail
             reader = None
         if reader is not None:
             if self._writer is not None:
@@ -1834,14 +1847,141 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         raise DbError("unsupported", "PostgreSQL has no SQLite checkpoint")
 
     def integrity_check(self):
+        """["ok"], or the problems found: a service that does not answer, a read service
+        without a compatible schema (an open already refuses a schema or identity the main
+        and the read service do not share), observations without all their dependencies."""
+        problems = self._service_problems()
         rows = self._read(
             "SELECT o.id FROM observation o LEFT JOIN observation_dep od "
             "ON od.observation_id = o.id GROUP BY o.id, o.dep_count "
             "HAVING count(od.fp_id) <> o.dep_count LIMIT 100"
         )
-        if not rows:
-            return ["ok"]
-        return [f"observation {row[0]} lacks dependencies" for row in rows]
+        problems += [f"observation {row[0]} lacks dependencies" for row in rows]
+        return problems or ["ok"]
+
+    def _service_problems(self):
+        problems = []
+        if self._writer is None:
+            problems.append(
+                f"service {self.service}-write does not answer ({self._main_unreachable})"
+            )
+        reader = self._reader
+        if reader is None:
+            problems.append(
+                f"service {self.service}-read does not answer ({self._reader_unreachable})"
+            )
+        elif reader.schema is None:
+            problems.append(f"service {reader.service} has no testmon schema")
+        else:
+            try:
+                self._check_schema(reader)
+            except DbError as exc:
+                problems.append(f"service {reader.service}: {exc}")
+        return problems
+
+    # ---------------------------------------------------------------- import
+
+    def import_records(self, rows, replace=False, report=None):
+        """Load the records rows(table) streams (testmon.db.EXPORT_TABLES, in that order)
+        into this database, keeping every id; then move the id generators past them.
+
+        One transaction on the main, all or nothing. A target that holds records is
+        refused (DbError "not_empty") unless replace, which empties it, its sessions and
+        counters too, in the same transaction. Keys, foreign keys and indexes are dropped
+        for the load and rebuilt in bulk before the commit, so the result is checked as
+        fully as an insert would check it. report(phase, rows or None, seconds) is called
+        after each table and after the rebuild. Returns {table: rows loaded}.
+        """
+        report = report or (lambda *args: None)
+        conn = self._writer_conn()
+        counts = {}
+        try:
+            with conn.transaction():
+                for setting in (
+                    "statement_timeout = 0",
+                    "synchronous_commit = on",
+                    f"maintenance_work_mem = '{IMPORT_MAINTENANCE_WORK_MEM}'",
+                ):
+                    conn.execute(f"SET LOCAL {setting}")
+                conn.execute(f"LOCK TABLE {', '.join(TABLES)} IN ACCESS EXCLUSIVE MODE")
+                held = [
+                    table
+                    for table in TABLES
+                    if conn.execute(
+                        f"SELECT EXISTS (SELECT 1 FROM {table})"
+                    ).fetchone()[0]
+                ]
+                if held and not replace:
+                    raise DbError(
+                        "not_empty",
+                        f"{self.location.path} already holds records (in "
+                        f"{', '.join(held)}); import with --replace to replace them",
+                    )
+                # empty (or emptied): COPY ... FREEZE needs the truncation in this transaction
+                conn.execute(f"TRUNCATE {', '.join(TABLES)} RESTART IDENTITY")
+                if replace:
+                    conn.execute(
+                        "DELETE FROM metadata WHERE key <> ALL(%s)",
+                        (list(DATABASE_METADATA),),
+                    )
+                restore = self._drop_keys(conn)
+                for table, columns in dbmod.EXPORT_TABLES:
+                    start = time.monotonic()
+                    loaded = 0
+                    with conn.cursor().copy(
+                        f"COPY {table} ({', '.join(columns)}) FROM STDIN (FREEZE)"
+                    ) as copy:
+                        for row in rows(table):
+                            copy.write_row(row)
+                            loaded += 1
+                    counts[table] = loaded
+                    report(table, loaded, time.monotonic() - start)
+                    dbmod._fault(f"import_{table}", psycopg.OperationalError)  # pylint: disable=protected-access
+                start = time.monotonic()
+                for statement in restore:
+                    conn.execute(statement)
+                for table in IDENTITY_TABLES:
+                    conn.execute(
+                        f"SELECT setval(pg_get_serial_sequence('{SCHEMA}.{table}', 'id'), "
+                        f"coalesce((SELECT max(id) FROM {table}), 0) + 1, false)"
+                    )
+                conn.execute(f"ANALYZE {', '.join(TABLES)}")
+                report("keys, indexes and statistics", None, time.monotonic() - start)
+        except psycopg.Error as exc:
+            raise classify(exc) from exc
+        self._wrote = True
+        return counts
+
+    @staticmethod
+    def _drop_keys(conn):
+        """Drop the record tables' keys, foreign keys and other indexes; returns the
+        statements that rebuild them as they were (indexes, then keys, then foreign keys)."""
+        tables = list(TABLES)
+        constraints = conn.execute(
+            "SELECT t.relname, c.conname, c.contype, pg_get_constraintdef(c.oid) "
+            "FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "WHERE n.nspname = %s AND t.relname = ANY(%s) AND c.contype IN ('p', 'u', 'f')",
+            (SCHEMA, tables),
+        ).fetchall()
+        indexes = conn.execute(
+            "SELECT i.relname, pg_get_indexdef(i.oid) FROM pg_index x "
+            "JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "WHERE n.nspname = %s AND t.relname = ANY(%s) AND NOT EXISTS ("
+            " SELECT 1 FROM pg_constraint c WHERE c.conindid = x.indexrelid)",
+            (SCHEMA, tables),
+        ).fetchall()
+        foreign = [row for row in constraints if row[2] == "f"]
+        keys = [row for row in constraints if row[2] != "f"]
+        for table, name, _, _ in foreign + keys:
+            conn.execute(f'ALTER TABLE {SCHEMA}.{table} DROP CONSTRAINT "{name}"')
+        for name, _ in indexes:
+            conn.execute(f'DROP INDEX {SCHEMA}."{name}"')
+        return [definition for _, definition in indexes] + [
+            f'ALTER TABLE {SCHEMA}.{table} ADD CONSTRAINT "{name}" {definition}'
+            for table, name, _, definition in keys + foreign
+        ]
 
     def backup(self, dest_path):
         raise DbError("unsupported", "back up a PostgreSQL database with pg_dump")

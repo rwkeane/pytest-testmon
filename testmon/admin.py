@@ -4,16 +4,29 @@
 
     init                       create the shared database (once per machine; for
                                PostgreSQL, the schema and identity on the main)
-    stats                      row counts, file sizes, sessions
-    check                      PRAGMA integrity_check (exit 1 when not ok)
+    stats                      row counts, file sizes (SQLite), sessions
+    check                      SQLite: PRAGMA integrity_check; PostgreSQL: both services
+                               answer, the schema is compatible, the identities agree
+                               (exit 1 when not ok)
     gc [--aggressive] [--retention-days N] [--max-versions N]
-    checkpoint                 WAL checkpoint (TRUNCATE)
-    backup DEST                consistent online copy (safe while tests run)
-    restore SRC [--force]      replace the database content with SRC
+    checkpoint                 WAL checkpoint (TRUNCATE)                    SQLite only
+    backup DEST                consistent online copy (safe while tests run) SQLite only
+    restore SRC [--force]      replace the database content with SRC         SQLite only
     explain NODEID [--env NAME]
                                every observation of a test and, against the source in
                                --rootdir, which dependency makes it (in)valid
     migrate                    apply pending schema migrations
+    import-sqlite SRC [--replace]
+                               PostgreSQL only: load the records of the SQLite database
+                               SRC (read-only; this fork's, at the current schema),
+                               keeping every id, all or nothing. A target holding records
+                               is refused unless --replace, which empties it first.
+                               Run --replace only while no test run uses the database: a
+                               running session could file its results under the wrong
+                               environment or test. Sessions and counters are not copied.
+
+On PostgreSQL, back up and restore with pg_dump and pg_restore; the file commands refuse
+a pg-service: locator before touching any file.
 
 Without --db the database is found like pytest finds it: TESTMON_SHARED_DB, then the
 testmon_shared_db option in --rootdir's pytest config, then TESTMON_DATAFILE / .testmondata.
@@ -25,6 +38,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 
 from testmon import db as dbmod
 from testmon import selection
@@ -59,6 +73,20 @@ def open_db(args):
     if location.service is None and not os.path.exists(location.path):
         raise SystemExit(f"testmon-admin: no database at {location.path}")
     return dbmod.open_database(location)
+
+
+def refuse_service(args, command):
+    """The location of a command that works on a SQLite file; a PostgreSQL location is
+    refused before any file is touched (exit 2)."""
+    location = resolve(args)
+    if location.service is not None:
+        print(
+            f"testmon-admin: {command} works on a SQLite file, and {location.path} is a "
+            "PostgreSQL database: back it up with pg_dump and restore it with pg_restore",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    return location
 
 
 def open_file_readonly(path):
@@ -111,16 +139,19 @@ def init_postgres(args, location):
 
 
 def cmd_stats(args):
+    location = resolve(args)
     with open_db(args) as database:
         counts = database.table_counts()
-        sizes = {
-            suffix or "db": os.path.getsize(database.datafile + suffix)
-            for suffix in ("", "-wal", "-shm")
-            if os.path.exists(database.datafile + suffix)
-        }
+        sizes = {}
+        if location.service is None:  # file sizes: SQLite's own
+            sizes = {
+                suffix or "db": os.path.getsize(location.path + suffix)
+                for suffix in ("", "-wal", "-shm")
+                if os.path.exists(location.path + suffix)
+            }
         sessions = database.session_counts()
         data = {
-            "path": database.datafile,
+            "path": location.path,
             "schema_version": database.schema_version(),
             "counts": counts,
             "bytes": sizes,
@@ -146,18 +177,21 @@ def cmd_check(args):
 
 
 def cmd_gc(args):
+    location = resolve(args)
     with open_db(args) as database:
         stats = database.gc(
             retention_days=args.retention_days,
             max_versions=args.max_versions,
             aggressive=args.aggressive,
         )
-        database.checkpoint("TRUNCATE")
+        if location.service is None:  # a WAL checkpoint is SQLite's own
+            database.checkpoint("TRUNCATE")
     emit(args, stats, "\n".join(f"{key}: {value}" for key, value in stats.items()))
     return 0
 
 
 def cmd_checkpoint(args):
+    refuse_service(args, "checkpoint")
     with open_db(args) as database:
         busy, log, checkpointed = database.checkpoint("TRUNCATE")
     emit(
@@ -169,6 +203,7 @@ def cmd_checkpoint(args):
 
 
 def cmd_backup(args):
+    refuse_service(args, "backup")
     with open_db(args) as database:
         database.backup(args.dest)
     with open_file_readonly(args.dest) as copy:
@@ -183,7 +218,7 @@ def cmd_backup(args):
 
 
 def cmd_restore(args):
-    path = resolve(args).path
+    path = refuse_service(args, "restore").path
     with open_file_readonly(args.src) as source:
         if source.integrity_check() != ["ok"]:
             raise SystemExit(f"testmon-admin: {args.src} fails integrity_check")
@@ -292,6 +327,52 @@ def cmd_migrate(args):
     return 0
 
 
+REPLACE_WARNING = (
+    "testmon-admin: --replace empties {target} and loads {source} in its place. Run it "
+    "only while no test run uses {target}: a running session could file its results "
+    "under the wrong environment or test."
+)
+
+
+def cmd_import_sqlite(args):
+    location = resolve(args)
+    if location.service is None:
+        print(
+            "testmon-admin: import-sqlite loads a PostgreSQL database (--db "
+            "pg-service:NAME); copy a SQLite file with backup and restore",
+            file=sys.stderr,
+        )
+        return 2
+    if args.replace:
+        print(
+            REPLACE_WARNING.format(target=location.path, source=args.src),
+            file=sys.stderr,
+            flush=True,
+        )
+    start = time.monotonic()
+
+    def progress(phase, rows, seconds):
+        shown = "rebuilt" if rows is None else f"{rows} rows"
+        print(f"  {phase}: {shown} in {seconds:.1f} s", file=sys.stderr, flush=True)
+
+    # the source is opened read-only and checked before the target is touched
+    with open_file_readonly(args.src) as source, source.export_records() as rows:
+        with dbmod.open_database(location) as target:
+            counts = target.import_records(rows, replace=args.replace, report=progress)
+    seconds = time.monotonic() - start
+    data = {
+        "source": args.src,
+        "target": location.path,
+        "replaced": bool(args.replace),
+        "rows": counts,
+        "seconds": round(seconds, 3),
+    }
+    lines = [f"imported {args.src} into {location.path} in {seconds:.1f} s"]
+    lines += [f"  {table}: {count} rows" for table, count in counts.items()]
+    emit(args, data, "\n".join(lines))
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="testmon-admin", description=__doc__.split("\n")[0]
@@ -325,6 +406,10 @@ def build_parser():
     explain_parser.add_argument("--env", default=None)
     explain_parser.set_defaults(func=cmd_explain)
     sub.add_parser("migrate").set_defaults(func=cmd_migrate)
+    import_parser = sub.add_parser("import-sqlite")
+    import_parser.add_argument("src")
+    import_parser.add_argument("--replace", action="store_true")
+    import_parser.set_defaults(func=cmd_import_sqlite)
     return parser
 
 
