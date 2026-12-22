@@ -50,13 +50,12 @@ FPFA2 = create_fingerprint_source("FA2", {2})
 
 
 class CoreTestmonDataForTest(CoreTestmonData):
-    def __init__(self, database=None, environment=None, system_packages=None, **kwargs):
+    def __init__(self, database=None, environment=None, **kwargs):
         # Use the classmethod to create and initialize
         instance = CoreTestmonData.for_local_run(
             rootdir="",
             database=database,
             environment=environment,
-            system_packages=system_packages,
             **kwargs,
         )
         # Copy all attributes to self
@@ -97,7 +96,7 @@ class CoreTestmonDataForTest(CoreTestmonData):
 
 @pytest.fixture
 def tmdata(testdir):
-    with CoreTestmonDataForTest(system_packages="default") as tmdata:
+    with CoreTestmonDataForTest() as tmdata:
         yield tmdata
 
 
@@ -317,7 +316,7 @@ class TestData:
 
     def test_write_and_clean_tests_simultaneously(self, tmdata):
         tmdata.write_fixture("test_a.py::n1", {"test_a.py": FINGERPRINT1})
-        with CoreTestmonDataForTest(system_packages="default") as tmdata2:
+        with CoreTestmonDataForTest() as tmdata2:
             tmdata2.determine_stable()
             tmdata2.sync_db_fs_tests(retain=set())
             tmdata2.db.finish_execution(tmdata.exec_id)
@@ -481,7 +480,9 @@ class TestData:
 
         with CoreTestmonData.for_local_run("") as td2:
             td2.determine_stable()
-            assert set(td2.all_tests) == set()
+            # the same environment (installed packages are not part of it), and
+            # sync_db_fs_tests deletes nothing: the record stays
+            assert set(td2.all_tests) == {"test_1"}
 
     def test_remove_unused_fingerprints(self, tmdata, monkeypatch):
         tmdata.write_fixture("n1", {"test_a.py": FINGERPRINT1})
@@ -531,103 +532,35 @@ class TestData:
 
     def test_environment_same(self, testdir):
         # same environment -> same execution id
-        environemnt_name = "default"
-        system_packages = "first_package 1.0.0, second_package 2.0.1, third_package 3.0 fourth_package 4"
-        python_version = "3.11"
         with CoreTestmonData.for_local_run(
-            "",
-            environment=environemnt_name,
-            system_packages=system_packages,
-            python_version=python_version,
+            "", environment="default", python_version="3.11"
         ) as td:
             with CoreTestmonData.for_local_run(
-                "",
-                environment=environemnt_name,
-                system_packages=system_packages,
-                python_version=python_version,
+                "", environment="default", python_version="3.11"
             ) as td2:
                 assert td.exec_id == td2.exec_id
+                assert not td2.system_packages_change
 
     def test_environment_diff_name(self, testdir):
         # environment differs in name -> different execution id
-        environemnt_name = "default"
-        environemnt_name2 = "default2"
-        system_packages = "first_package 1.0.0, second_package 2.0.0"
-        python_version = "3.11"
         with CoreTestmonData.for_local_run(
-            "",
-            environment=environemnt_name,
-            system_packages=system_packages,
-            python_version=python_version,
+            "", environment="default", python_version="3.11"
         ) as td:
             with CoreTestmonData.for_local_run(
-                "",
-                environment=environemnt_name2,
-                system_packages=system_packages,
-                python_version=python_version,
-            ) as td2:
-                assert td.exec_id != td2.exec_id
-
-    def test_environment_same_packages(self, testdir):
-        # environment differs in system_packages -> different execution id
-        environemnt_name = "default"
-        system_packages = "first_package 1.0.0, second_package 2.0, third_package 3"
-        system_packages2 = "first_package 1.0.1, second_package 2.0, third_package 3"
-        python_version = "3.11"
-        with CoreTestmonData.for_local_run(
-            "",
-            environment=environemnt_name,
-            system_packages=system_packages,
-            python_version=python_version,
-        ) as td:
-            with CoreTestmonData.for_local_run(
-                "",
-                environment=environemnt_name,
-                system_packages=system_packages2,
-                python_version=python_version,
-            ) as td2:
-                assert td.exec_id == td2.exec_id
-
-    def test_environment_diff_packages(self, testdir):
-        # environment differs in system_packages -> different execution id
-        environemnt_name = "default"
-        system_packages = "first_package 1.0.0, second_package 2.0, third_package 3"
-        system_packages2 = "first_package 1.1.0, second_package 2.0, third_package 3"
-        python_version = "3.11"
-        with CoreTestmonData.for_local_run(
-            "",
-            environment=environemnt_name,
-            system_packages=system_packages,
-            python_version=python_version,
-        ) as td:
-            with CoreTestmonData.for_local_run(
-                "",
-                environment=environemnt_name,
-                system_packages=system_packages2,
-                python_version=python_version,
+                "", environment="default2", python_version="3.11"
             ) as td2:
                 assert td.exec_id != td2.exec_id
 
     def test_environment_diff_pyversion(self, testdir):
         # environment differs in python_version -> different execution id
-        environemnt_name = "default"
-        system_packages = "first_package 1.0.0, second_package 2.0.0"
-        python_version = "3.11"
-        python_version2 = "3.7"
-
         with CoreTestmonData.for_local_run(
-            "",
-            environment=environemnt_name,
-            system_packages=system_packages,
-            python_version=python_version,
+            "", environment="default", python_version="3.11"
         ) as td:
             with CoreTestmonData.for_local_run(
-                "",
-                environment=environemnt_name,
-                system_packages=system_packages,
-                python_version=python_version2,
+                "", environment="default", python_version="3.7"
             ) as td2:
                 assert td.exec_id != td2.exec_id
+                assert td2.system_packages_change  # reported as packages_changed
 
 
 class TestCoreTestmon:

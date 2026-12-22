@@ -36,7 +36,7 @@ WRITER = """
     from testmon.process_code import checksums_to_blob
     path, seconds = sys.argv[1], float(sys.argv[2])
     database = db.DB(path, shared=True)
-    env_id, _ = database.fetch_or_create_environment("race", "p", "3")
+    env_id, _ = database.fetch_or_create_environment("race", "3")
     written = []
     deadline = time.time() + seconds
     n = 0

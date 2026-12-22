@@ -1261,15 +1261,10 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
                 raise error from exc
         return rows[0] if rows else None
 
-    def fetch_or_create_environment(
-        self, environment_name, system_packages, python_version, project=""
-    ):
-        key = (
-            project or "",
-            environment_name,
-            system_packages or "",
-            python_version or "",
-        )
+    def fetch_or_create_environment(self, environment_name, python_version, project=""):
+        """(env_id, packages_changed), as testmon.db's: an environment is (project, name,
+        python_version), and its system_packages is always ""."""
+        key = (project or "", environment_name, "", python_version or "")
         row = self._environment_row(key)
         if row and row["last_used_at"] > dbmod.now() - dbmod.LAST_USED_GRANULARITY:
             return row["id"], False
@@ -1297,22 +1292,16 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
     def initiate_execution(  # pylint: disable=unused-argument
         self,
         environment_name,
-        system_packages,
         python_version,
         execution_metadata=None,
         project="",
     ):
-        key = (
-            project or "",
-            environment_name,
-            system_packages or "",
-            python_version or "",
-        )
+        key = (project or "", environment_name, "", python_version or "")
         exec_id = packages_changed = None
         if self._writer is not None:
             try:
                 exec_id, packages_changed = self.fetch_or_create_environment(
-                    environment_name, system_packages, python_version, project=project
+                    environment_name, python_version, project=project
                 )
             except DbError as exc:
                 if exc.kind == CONFIGURATION or self._writer is not None:
@@ -1889,8 +1878,10 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         refused (DbError "not_empty") unless replace, which empties it, its sessions and
         counters too, in the same transaction. Keys, foreign keys and indexes are dropped
         for the load and rebuilt in bulk before the commit, so the result is checked as
-        fully as an insert would check it. report(phase, rows or None, seconds) is called
-        after each table and after the rebuild. Returns {table: rows loaded}.
+        fully as an insert would check it. Each (project, name, python_version) group of
+        environments is collapsed to its newest (_collapse_environments): installed
+        packages are no longer part of the identity. report(phase, rows or None, seconds)
+        is called after each table and after the rebuild. Returns {table: rows loaded}.
         """
         report = report or (lambda *args: None)
         conn = self._writer_conn()
@@ -1937,6 +1928,7 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
                     counts[table] = loaded
                     report(table, loaded, time.monotonic() - start)
                     dbmod._fault(f"import_{table}", psycopg.OperationalError)  # pylint: disable=protected-access
+                self._collapse_environments(conn)
                 start = time.monotonic()
                 for statement in restore:
                     conn.execute(statement)
@@ -1951,6 +1943,25 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
             raise classify(exc) from exc
         self._wrote = True
         return counts
+
+    @staticmethod
+    def _collapse_environments(conn):
+        """Installed packages are not part of an environment's identity: the newest (highest
+        id) environment of each (project, name, python_version) becomes its "" environment,
+        records included. An older one that held "" is renamed "(superseded <id>)", so the
+        keys stay unique; the older ones age out through gc."""
+        conn.execute(
+            "UPDATE environment e SET system_packages = '(superseded ' || e.id || ')' "
+            "WHERE e.system_packages = '' AND EXISTS (SELECT 1 FROM environment n "
+            "WHERE n.project = e.project AND n.name = e.name "
+            "AND n.python_version = e.python_version AND n.id > e.id)"
+        )
+        conn.execute(
+            "UPDATE environment e SET system_packages = '' "
+            "WHERE e.system_packages <> '' AND NOT EXISTS (SELECT 1 FROM environment n "
+            "WHERE n.project = e.project AND n.name = e.name "
+            "AND n.python_version = e.python_version AND n.id > e.id)"
+        )
 
     @staticmethod
     def _drop_keys(conn):

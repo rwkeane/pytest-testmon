@@ -71,7 +71,7 @@ def new_pg_db():
     test_db = clustermod.cluster().new_database()
     storage = attach_adapter(test_db.open(), test_db)
     storage.test_db = test_db
-    env_id, _ = storage.fetch_or_create_environment("default", "pkgs", "3.12")
+    env_id, _ = storage.fetch_or_create_environment("default", "3.12")
     return storage, env_id
 
 
@@ -89,7 +89,7 @@ def reused_pg_db():
         "collection_snapshot, session CASCADE"
     )
     storage = attach_adapter(test_db.open(), test_db)
-    env_id, _ = storage.fetch_or_create_environment("default", "pkgs", "3.12")
+    env_id, _ = storage.fetch_or_create_environment("default", "3.12")
     return storage, env_id
 
 

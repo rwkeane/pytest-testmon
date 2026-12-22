@@ -32,7 +32,6 @@ from testmon import db
 from testmon import report as tm_report
 from testmon.common import (
     get_logger,
-    get_system_packages,
     find_foreign_checkout_imports,
 )
 from testmon.config import (
@@ -212,7 +211,7 @@ def pytest_addoption(parser):
     parser.addini("environment_expression", "environment expression", default="")
     parser.addini(
         "testmon_ignore_dependencies",
-        "ignore dependencies",
+        "no effect: installed packages are not part of an environment's identity",
         type="args",
         default=[],
     )
@@ -317,22 +316,14 @@ def init_testmon_data(config: Config):
         config.testmon_data = testmon_data
         if testmon_data.exec_id is None:
             testmon_data._init_for_local_run(  # pylint: disable=protected-access
-                environment,
-                get_system_packages(
-                    ignore=config.getini("testmon_ignore_dependencies"), rootdir=rootdir
-                ),
-                None,
-                project,
+                environment, None, project
             )
         testmon_data.determine_stable(context_files(config), use_snapshots)
         return
 
-    ignore_dependencies = config.getini("testmon_ignore_dependencies")
-    system_packages = get_system_packages(ignore=ignore_dependencies, rootdir=rootdir)
     testmon_data: TestmonData = TestmonData.for_local_run(
         rootdir=rootdir,
         environment=environment,
-        system_packages=system_packages,
         project=project,
         db_location=location,
         timeout=timeout,
@@ -620,7 +611,7 @@ def changed_message(
             message += "new DB, "
         else:
             message += (
-                "The packages installed in your Python environment have been changed. "
+                "The Python version of this environment has changed. "
                 "All tests have to be re-executed. "
                 if packages_change
                 else f"changed files: {changed_files_msg}, unchanged files: {len(stable_files)}, "

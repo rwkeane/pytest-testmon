@@ -383,19 +383,17 @@ class TestEnvironments:
             f"Metadata-Version: 2.1\nName: fakepkg\nVersion: {version}\n"
         )
 
-    def test_package_change_and_revert(self, repo, shared_db, tmp_path):
-        assert_ran(run_pytest(repo.path, shared_db), ALL_SAMPLE_TESTS)
+    def test_a_package_change_reuses_the_environment(self, repo, shared_db, tmp_path):
+        # installed packages are not part of an environment's identity
+        first = run_pytest(repo.path, shared_db)
+        assert_ran(first, ALL_SAMPLE_TESTS)
         site = tmp_path / "site"
         self.fake_dist(site, "1.0")
         run = run_pytest(repo.path, shared_db, env={"PYTHONPATH": str(site)})
-        assert_ran(run, ALL_SAMPLE_TESTS)
-        assert run.report["environment"]["packages_changed"]
-        assert_ran(
-            run_pytest(repo.path, shared_db), set()
-        )  # back: the old env is reused
-        assert_ran(
-            run_pytest(repo.path, shared_db, env={"PYTHONPATH": str(site)}), set()
-        )
+        assert_ran(run, set())
+        assert not run.report["environment"]["packages_changed"]
+        assert run.report["environment"]["id"] == first.report["environment"]["id"]
+        assert_ran(run_pytest(repo.path, shared_db), set())
 
     def test_testmon_env_separates(self, repo, shared_db):
         assert_ran(run_pytest(repo.path, shared_db), ALL_SAMPLE_TESTS)

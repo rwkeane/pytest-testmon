@@ -1,4 +1,3 @@
-import importlib.metadata
 import json
 import os
 import sys
@@ -80,46 +79,6 @@ class TestDbLocation:
         assert read_project_ini(str(tmp_path)) == {"testmon_shared_db": "~/db"}
         (tmp_path / "pytest.ini").write_text("[pytest]\ntestmon_shared_db = /p\n")
         assert read_project_ini(str(tmp_path)) == {"testmon_shared_db": "/p"}
-
-
-def fake_dist(directory, name, version, editable_dir=None):
-    info = directory / f"{name}-{version}.dist-info"
-    info.mkdir(parents=True)
-    (info / "METADATA").write_text(
-        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
-    )
-    if editable_dir is not None:
-        (info / "direct_url.json").write_text(
-            json.dumps(
-                {"url": Path(editable_dir).as_uri(), "dir_info": {"editable": True}}
-            )
-        )
-    return importlib.metadata.PathDistribution(info)
-
-
-class TestSystemPackages:
-    def test_editable_install_of_the_project_is_left_out(self, tmp_path, monkeypatch):
-        project = tmp_path / "project"
-        other = tmp_path / "other"
-        project.mkdir()
-        other.mkdir()
-        site = tmp_path / "site"
-        dists = [
-            fake_dist(site, "proj", "0.1.dev7+gabc", editable_dir=project),
-            fake_dist(site, "otherlib", "2.0", editable_dir=other),
-            fake_dist(site, "requests", "2.31.0"),
-        ]
-        monkeypatch.setattr(importlib.metadata, "distributions", lambda: dists)
-        assert (
-            common.get_system_packages(rootdir=str(project))
-            == "otherlib 2.0, requests 2.31.0"
-        )
-        assert (
-            "proj" in common.get_system_packages()
-        )  # upstream behaviour without rootdir
-        assert common.get_system_packages(
-            ignore={"requests"}, rootdir=str(project)
-        ) == ("otherlib 2.0")
 
 
 class TestForeignCheckout:

@@ -24,8 +24,6 @@ from testmon.dynamo import DynamoTracker, DynamoUnsupported
 from testmon import TESTMON_VERSION as TM_CLIENT_VERSION
 from testmon.common import (
     get_logger,
-    get_system_packages,
-    drop_patch_version,
     git_current_head,
 )
 from testmon.config import resolve_db_location
@@ -240,7 +238,6 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         rootdir,
         database=None,
         environment=None,
-        system_packages=None,
         python_version=None,
         project="",
         db_location=None,
@@ -256,9 +253,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             standby_max_age=standby_max_age,
         )
         try:
-            instance._init_for_local_run(
-                environment, system_packages, python_version, project
-            )
+            instance._init_for_local_run(environment, python_version, project)
         except BaseException:
             instance.close_connection()
             raise
@@ -267,23 +262,18 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
     def _init_for_local_run(
         self,
         environment=None,
-        system_packages=None,
         python_version=None,
         project="",
     ):
-        """Internal method to initialize for local run."""
+        """Internal method to initialize for local run. The environment is (project,
+        environment, python_version): installed packages are not part of it."""
         self.environment = environment if environment else "default"
-
-        if system_packages is None:
-            system_packages = get_system_packages()
-        system_packages = drop_patch_version(system_packages)
 
         if not python_version:
             python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 
         result = self.db.initiate_execution(
             self.environment,
-            system_packages,
             python_version,
             {"tm_client_version": TM_CLIENT_VERSION, "ci": os.environ.get("CI")},
             project=project or "",

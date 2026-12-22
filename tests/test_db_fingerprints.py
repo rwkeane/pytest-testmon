@@ -46,7 +46,7 @@ class TestFingerprintAfterBytesOnlyChange:
     ):
         datafile = str(tmp_path / ".testmondata")
         db = DB(datafile)
-        exec_id, _ = db.fetch_or_create_environment("default", "", "3")
+        exec_id, _ = db.fetch_or_create_environment("default", "3")
         record(db, exec_id, "test_a.py::test_a", old_source)
         record(db, exec_id, "test_b.py::test_b", new_source)
 

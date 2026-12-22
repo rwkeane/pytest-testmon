@@ -143,7 +143,7 @@ class TestWritePath:
         assert count(database, "dep_fp") == 0
         # a new session (which refreshes its environment) records the same dependency:
         # a new fingerprint row, nothing cached from before
-        env_id, _ = database.fetch_or_create_environment("default", "pkgs", "3.12")
+        env_id, _ = database.fetch_or_create_environment("default", "3.12")
         database.record_observations(env_id, [obs])
         assert count(database, "observation") == 1
         assert count(database, "observation_dep") == 1
@@ -504,19 +504,67 @@ class TestSchema:
 
 
 class TestEnvironments:
-    def test_package_change_keeps_the_old_environment(self, database):
-        first, changed = database.fetch_or_create_environment("e", "a 1.0", "3.12")
+    def test_python_version_change_keeps_the_old_environment(self, database):
+        first, changed = database.fetch_or_create_environment("e", "3.12")
         assert not changed
         database.record_observations(first, [observation("t", [dep("a.py", V1, [0])])])
-        second, changed = database.fetch_or_create_environment("e", "a 1.1", "3.12")
+        second, changed = database.fetch_or_create_environment("e", "3.13")
         assert changed and second != first
-        back, changed = database.fetch_or_create_environment("e", "a 1.0", "3.12")
+        assert not database.all_test_executions(second)
+        back, changed = database.fetch_or_create_environment("e", "3.12")
         assert back == first and not changed
         assert database.all_test_executions(first)
 
+    def test_the_environment_key_holds_no_packages(self, database):
+        env_id, _ = database.fetch_or_create_environment("e", "3.12")
+        assert (
+            database.con.execute(
+                "SELECT system_packages FROM environment WHERE id = ?", (env_id,)
+            ).fetchone()[0]
+            == ""
+        )
+
+    @pytest.mark.sqlite_only(
+        reason="adoption at first use; PostgreSQL collapses at import-sqlite"
+    )
+    def test_the_newest_environment_keyed_by_packages_is_adopted(self, database):
+        def insert(packages, python):  # as a client that keyed them by packages did
+            timestamp = dbmod.now()
+            return database.con.execute(
+                "INSERT INTO environment (project, name, system_packages, "
+                "python_version, created_at, last_used_at) VALUES ('', 'e', ?, ?, ?, ?)",
+                (packages, python, timestamp, timestamp),
+            ).lastrowid
+
+        older = insert("a 1.0", "3.12")
+        newest = insert("a 1.1", "3.12")
+        other_python = insert("a 1.1", "3.11")
+        database.record_observations(
+            older, [observation("old", [dep("a.py", V1, [0])])]
+        )
+        database.record_observations(newest, [observation("t", [dep("a.py", V1, [0])])])
+        adopted, changed = database.fetch_or_create_environment("e", "3.12")
+        assert adopted == newest and not changed
+        assert set(database.all_test_executions(adopted)) == {"t"}
+        packages = dict(
+            database.con.execute("SELECT id, system_packages FROM environment")
+        )
+        assert packages == {
+            database.env_id: "",  # the fixture's "default"
+            older: "a 1.0",  # left to gc
+            newest: "",
+            other_python: "a 1.1",  # another Python version: another group
+        }
+        assert database.fetch_or_create_environment("e", "3.12") == (newest, False)
+        assert database.fetch_or_create_environment("e", "3.11") == (
+            other_python,
+            False,
+        )
+        assert count(database, "environment") == 4
+
     def test_project_namespaces(self, database):
-        a, _ = database.fetch_or_create_environment("default", "p", "3.12", project="a")
-        b, _ = database.fetch_or_create_environment("default", "p", "3.12", project="b")
+        a, _ = database.fetch_or_create_environment("default", "3.12", project="a")
+        b, _ = database.fetch_or_create_environment("default", "3.12", project="b")
         assert a != b
 
 
@@ -584,7 +632,7 @@ class TestGc:
             database.env_id, [("test_a.py", "ctx", ["x"])]
         )
         database.start_session(database.env_id, True, True)
-        unused_env, _ = database.fetch_or_create_environment("unused", "p", "3.12")
+        unused_env, _ = database.fetch_or_create_environment("unused", "3.12")
         clock.advance(31)
         database.gc(retention_days=60)
         assert count(database, "fp_match") == 0  # memo older than 30 days

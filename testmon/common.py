@@ -1,45 +1,11 @@
-import importlib.metadata
 import importlib.util
 import json
 import logging
 import os
-import re
 import subprocess
 import sys
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Dict, List, TypedDict
-
-
-def editable_location(dist):
-    """The source directory of an editable (PEP 660 / develop) install, else None."""
-    metadata_dir = getattr(dist, "_path", None)
-    if metadata_dir is not None:
-        # cheap pre-check: most distributions have no direct_url.json at all
-        try:
-            if not os.path.exists(os.path.join(str(metadata_dir), "direct_url.json")):
-                return None
-        except (OSError, TypeError):
-            pass
-    try:
-        text = dist.read_text("direct_url.json")
-    except (OSError, ValueError):
-        return None
-    if not text:
-        return None
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return None
-    if not (data.get("dir_info") or {}).get("editable"):
-        return None
-    url = data.get("url", "")
-    if not url.startswith("file:"):
-        return None
-    return os.path.realpath(
-        urllib.request.url2pathname(urllib.parse.urlparse(url).path)
-    )
 
 
 def _inside(path, real_root):
@@ -118,35 +84,6 @@ def inactive_reason(root=None, find_spec=importlib.util.find_spec):
     return None
 
 
-def _dist_base(dist):
-    try:
-        return os.path.realpath(str(dist.locate_file("")))
-    except (OSError, TypeError, ValueError, NotImplementedError):
-        return None
-
-
-def get_system_packages_raw(rootdir=None):
-    """(name, version) of installed distributions.
-
-    Distributions installed in editable mode from inside rootdir (the project under test)
-    are left out: coverage tracks their source already, and their version often changes
-    with every commit (setuptools-scm, hatch-vcs), which would invalidate everything.
-    Distributions that live in testmon's own stage directory (testmon and its driver) are
-    left out too: the stage is not part of the environment. Everything installed in the
-    environment itself counts, a driver included.
-    """
-    real_root = os.path.realpath(rootdir) if rootdir else None
-    stage = stage_root()
-    for dist in importlib.metadata.distributions():
-        if stage and _dist_base(dist) == stage:
-            continue
-        if real_root:
-            location = editable_location(dist)
-            if location and _inside(location, real_root):
-                continue
-        yield dist.metadata["Name"], dist.version
-
-
 class FileFp(TypedDict):
     filename: str
     method_checksums: List[int] = None
@@ -190,29 +127,6 @@ def get_logger(name):
 
 
 logger = get_logger(__name__)
-
-
-def get_system_packages(ignore=None, rootdir=None):
-    if not ignore:
-        ignore = set(("pytest-testmon", "pytest-testmon"))
-    raw = get_system_packages_raw(rootdir) if rootdir else get_system_packages_raw()
-    return ", ".join(
-        sorted(
-            {
-                f"{package} {version}"
-                for (package, version) in raw
-                if package not in ignore and package != "UNKNOWN" and version != "0.0.0"
-            }
-        )
-    )
-
-
-def drop_patch_version(system_packages):
-    return re.sub(
-        r"\b([\w_-]+\s\d+\.\d+)\.\w+\b",  # extract (Package M.N).P / drop .patch
-        r"\1",
-        system_packages,
-    )
 
 
 #

@@ -57,5 +57,5 @@ def new_db(path, shared=False, backend="sqlite"):
 
         return backends.new_pg_db()
     database = dbmod.DB(str(path), shared=shared, create=shared)
-    env_id, _ = database.fetch_or_create_environment("default", "pkgs", "3.12")
+    env_id, _ = database.fetch_or_create_environment("default", "3.12")
     return database, env_id

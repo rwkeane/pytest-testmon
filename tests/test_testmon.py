@@ -35,7 +35,6 @@ from tests.lib4tests import GetTestmonDataPlugin, LocalRemote  # noqa: F401
 
 # use the fixture here
 
-from testmon.common import get_system_packages
 from testmon.report import load_report
 
 pytest_plugins = ("pytester",)
@@ -756,7 +755,7 @@ def test_add():    assert add(1, 2) == 3
             tmdata_with_dummy_packages.determine_stable()
             assert bool(not tmdata_with_dummy_packages.system_packages_change)
 
-    def test_packages_miss(self, testdir):
+    def test_python_version_miss(self, testdir):
         testdir.makepyfile(
             test_a="""
             def test_add():
@@ -766,10 +765,10 @@ def test_add():    assert add(1, 2) == 3
         testdir.runpytest_inprocess("--testmon")
 
         with CoreTestmonData.for_local_run(
-            "", system_packages="nonsense"
-        ) as tmdata_with_dummy_packages:
-            tmdata_with_dummy_packages.determine_stable()
-            assert bool(tmdata_with_dummy_packages.system_packages_change)
+            "", python_version="2.7.18"
+        ) as tmdata_with_other_python:
+            tmdata_with_other_python.determine_stable()
+            assert bool(tmdata_with_other_python.system_packages_change)
 
     def test_interrupted(self, test_a, testdir):
         testdir.runpytest_inprocess("--testmon")
@@ -1883,14 +1882,32 @@ def test_add():    assert add(1, 2) == 3
         result = testdir.runpytest_inprocess("--testmon-nocollect")
         result.assert_outcomes(passed=0, failed=0, skipped=0)
 
-    def test_change_packages(self, local_remote, mocker):  # , local_remote):
-        from testmon.common import get_system_packages
+    def test_change_packages(self, local_remote, testdir, mocker):
+        # installed packages are not part of the environment: a changed package list
+        # reuses the environment and its records
+        import importlib.metadata  # pylint: disable=import-outside-toplevel
+        from pathlib import Path  # pylint: disable=import-outside-toplevel
 
-        mocker.patch(
-            "testmon.pytest_testmon.get_system_packages",
-            return_value=get_system_packages() + ", added_package 1.0.0",
-        )
+        real_distributions = importlib.metadata.distributions
 
+        def with_package(version):
+            info = Path(str(testdir.tmpdir), f"site-{version}")
+            info = info / f"added_package-{version}.dist-info"
+            info.mkdir(parents=True)
+            (info / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: added_package\nVersion: {version}\n"
+            )
+            dist = importlib.metadata.PathDistribution(info)
+            mocker.patch(
+                "importlib.metadata.distributions",
+                lambda **kwargs: [*real_distributions(**kwargs), dist],
+            )
+            assert ("added_package", version) in {
+                (d.metadata["Name"], d.version)
+                for d in importlib.metadata.distributions()
+            }
+
+        with_package("1.0.0")
         local_remote.makepyfile(
             test_a="""
             def test_add():
@@ -1900,24 +1917,17 @@ def test_add():    assert add(1, 2) == 3
                 assert True
                     """
         )
-        # the mocking of course doesn't propagate to the xdist workers
-        # we have to create the testmondata via local (non-xdist) run
-        result = local_remote.runpytest_local_inprocess("--testmon")
-        result.assert_outcomes(passed=2)
-
-        mocker.patch(
-            "testmon.pytest_testmon.get_system_packages",
-            return_value=get_system_packages(),
-        )
-
         result = local_remote.runpytest_inprocess("--testmon")
         result.assert_outcomes(passed=2)
 
-    def test_ignore_packages_change(
-        self, testdir, local_remote, mocker
-    ):  # , local_remote):
-        from testmon.common import get_system_packages_raw
+        with_package("2.0.0")
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(passed=0, failed=0)
+        assert "has changed" not in result.stdout.str()
 
+    def test_ignore_dependencies_is_accepted_and_has_no_effect(
+        self, testdir, local_remote
+    ):
         testdir.makeini(
             """
                         [pytest]
@@ -1925,10 +1935,6 @@ def test_add():    assert add(1, 2) == 3
                                               two
                         """
         )
-
-        packages = set(get_system_packages_raw())
-        packages.add(("added_package", "1.0.0"))
-        mocker.patch("testmon.common.get_system_packages_raw", return_value=packages)
         local_remote.makepyfile(
             test_a="""
             def test_add():
@@ -1940,13 +1946,9 @@ def test_add():    assert add(1, 2) == 3
         )
         result = local_remote.runpytest_inprocess("--testmon")
         result.assert_outcomes(passed=2)
-
-        packages = set(get_system_packages_raw())
-        packages.add(("added_package", "2.0.0"))
-        mocker.patch("testmon.common.get_system_packages_raw", return_value=packages)
+        assert "testmon_ignore_dependencies" not in result.stdout.str()
 
         result = local_remote.runpytest_inprocess("--testmon")
-        result.assert_outcomes(0, 0, 0)
         result.assert_outcomes(passed=0, failed=0)
 
 
@@ -3132,7 +3134,6 @@ class TestStats:
         testdir.runpytest_subprocess("--testmon")
         with CoreTestmonData.for_local_run(
             testdir.tmpdir.strpath,
-            system_packages=get_system_packages(),
             python_version=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         ) as td:
             assert td.db.fetch_attribute(attribute="tests_all") == 1
@@ -3152,7 +3153,6 @@ class TestStats:
         testdir.runpytest_subprocess("--testmon")
         with CoreTestmonData.for_local_run(
             testdir.tmpdir.strpath,
-            system_packages=get_system_packages(),
             python_version=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         ) as td:
             assert td.db.fetch_attribute(attribute="time_saved") == 0

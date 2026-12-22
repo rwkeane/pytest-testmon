@@ -234,7 +234,7 @@ def test_an_unknown_environment_with_the_main_cut(repo, pgdb, cluster, relays):
 
 def test_a_cancelled_standby_read_is_retried(pgdb, cluster):
     with pgdb.open() as storage:
-        env_id, _ = storage.fetch_or_create_environment("default", "pkgs", "3.12")
+        env_id, _ = storage.fetch_or_create_environment("default", "3.12")
         storage.record_observations(
             env_id, [observation("t", [dep("a.py", (1, 2), [0])])]
         )
@@ -472,7 +472,7 @@ def test_writes_return_after_the_main_comes_back(pgdb, cluster, relays, monkeypa
     main = relays(cluster.main)
     pgdb.through(main=main)
     with pgdb.open(timeout=2) as storage:
-        env_id, _ = storage.fetch_or_create_environment("default", "pkgs", "3.12")
+        env_id, _ = storage.fetch_or_create_environment("default", "3.12")
 
         def batch(name):
             return [observation(name, [dep("a.py", (1, 2), [0])])]
@@ -581,19 +581,19 @@ def test_long_keys_are_stored_and_matched_exactly(backend, tmp_path):
 
         storage = DB(str(tmp_path / "db.sqlite"), shared=True, create=True)
     rng = random.Random(4)
-    packages = "".join(rng.choice("abcdefghij =,.") for _ in range(4000))
-    packages_b = (
-        packages[:3500] + ("x" if packages[3500] != "x" else "y") + packages[3501:]
+    env_name = "".join(rng.choice("abcdefghij =,.") for _ in range(4000))
+    env_name_b = (
+        env_name[:3500] + ("x" if env_name[3500] != "x" else "y") + env_name[3501:]
     )
     name = "tests/test_long.py::test_" + "n" * 3000
     name_b = name[:-1] + "m"
     blob = bytes(rng.getrandbits(8) for _ in range(10000))
     blob_b = blob[:3500] + bytes([blob[3500] ^ 1]) + blob[3501:]
     try:
-        env_a, _ = storage.fetch_or_create_environment("e", packages, "3.12")
-        env_b, _ = storage.fetch_or_create_environment("e", packages_b, "3.12")
+        env_a, _ = storage.fetch_or_create_environment(env_name, "3.12")
+        env_b, _ = storage.fetch_or_create_environment(env_name_b, "3.12")
         assert env_a != env_b
-        assert storage.fetch_or_create_environment("e", packages, "3.12")[0] == env_a
+        assert storage.fetch_or_create_environment(env_name, "3.12")[0] == env_a
         for env_id in (env_a, env_b):
             storage.record_observations(
                 env_id,
@@ -627,7 +627,7 @@ CONCURRENT_WRITER = """
     locator, seed = sys.argv[1], int(sys.argv[2])
     rng = random.Random(seed)
     storage = db.open_database(location_for(locator, "/", "cli"))
-    env_id, _ = storage.fetch_or_create_environment("default", "pkgs", "3.12")
+    env_id, _ = storage.fetch_or_create_environment("default", "3.12")
     stored = 0
     for batch in range(15):
         observations = []
@@ -675,7 +675,7 @@ def test_a_batch_costs_the_same_round_trips_whatever_its_size(pgdb, cluster, rel
     pgdb.through(main=main)
     turns = {}
     with pgdb.open() as storage:
-        env_id, _ = storage.fetch_or_create_environment("default", "pkgs", "3.12")
+        env_id, _ = storage.fetch_or_create_environment("default", "3.12")
         for size in (25, 250):
             batch = [
                 observation(
@@ -733,12 +733,6 @@ def test_a_test_that_forks_leaves_the_storage_working(tmp_path, pgdb):
 # C2: the stage, the inactive plugin, the locator, init
 # ------------------------------------------------------------------------------------------
 
-PACKAGES = """
-    from testmon.common import get_system_packages_raw, stage_root
-    import json
-    print(json.dumps([stage_root(), sorted(get_system_packages_raw())]))
-"""
-
 
 def make_stage(tmp_path, python=None):
     stage = tmp_path / "stage"
@@ -764,32 +758,6 @@ def without_testmon_installed(*first):
     the editable install of this checkout does not hook imports: the environment then
     has testmon's distribution but imports testmon from the path, as from a stage."""
     return {"PYTHONPATH": os.pathsep.join([*map(str, first), SITE_PACKAGES])}
-
-
-def packages_with(env, cwd):
-    out = subprocess.run(
-        [PYTHON, "-S", "-c", textwrap.dedent(PACKAGES)],
-        cwd=cwd,  # not this checkout: `-c` puts the working directory first on the path
-        env=clean_env(env),
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    return json.loads(out)
-
-
-def test_a_stage_first_on_the_path_does_not_change_system_packages(tmp_path):
-    stage = make_stage(tmp_path)
-    root, staged = packages_with(without_testmon_installed(stage), tmp_path)
-    assert root == str(stage.resolve())
-    plain = tmp_path / "plain"  # testmon's package alone, as no stage
-    shutil.copytree(Path(common.__file__).parent, plain / "testmon")
-    unstaged_root, unstaged = packages_with(without_testmon_installed(plain), tmp_path)
-    assert unstaged_root is None
-    assert staged == unstaged
-    # the driver installed in the environment itself still counts
-    assert any(name == "psycopg" for name, _ in unstaged)
-    assert ("psycopg", "3.9.9") not in [tuple(item) for item in staged]
 
 
 def test_the_plugin_is_inactive_without_coverage_or_on_another_python(tmp_path):
@@ -885,7 +853,7 @@ def test_durations_give_up_within_one_deadline_on_a_silent_server(
 
 def test_durations_with_a_slow_first_host_keep_one_deadline(pgdb, cluster, relays):
     with pgdb.open() as storage:
-        env_id, _ = storage.fetch_or_create_environment("default", "pkgs", "3.12")
+        env_id, _ = storage.fetch_or_create_environment("default", "3.12")
         storage.record_observations(
             env_id, [observation("t", [dep("a.py", (1,), [0])])]
         )
@@ -930,8 +898,8 @@ def test_durations_on_sqlite_keep_one_deadline(tmp_path):
 
 def test_durations_from_another_tool(pgdb):
     with pgdb.open() as storage:
-        env_a, _ = storage.fetch_or_create_environment("a", "pkgs", "3.12")
-        env_b, _ = storage.fetch_or_create_environment("b", "pkgs", "3.12")
+        env_a, _ = storage.fetch_or_create_environment("a", "3.12")
+        env_b, _ = storage.fetch_or_create_environment("b", "3.12")
         storage.record_observations(
             env_a, [observation("t", [dep("a.py", (1,), [0])], duration=1.0)]
         )
@@ -971,7 +939,7 @@ def test_both_backends_decide_alike_on_a_generated_history(tmp_path, pgdb):
     pg_db = pgdb.open()
     try:
         envs = [
-            db.fetch_or_create_environment("default", "pkgs", "3.12")[0]
+            db.fetch_or_create_environment("default", "3.12")[0]
             for db in (sqlite_db, pg_db)
         ]
         files = [f"f{i}.py" for i in range(6)]
@@ -1065,8 +1033,7 @@ def sqlite_history(path, seed, monkeypatch, steps=32, sessions=False):
     trees = []
     try:
         envs = [
-            database.fetch_or_create_environment(f"env{i}", "pkgs", "3.12")[0]
-            for i in range(3)
+            database.fetch_or_create_environment(f"env{i}", "3.12")[0] for i in range(3)
         ]
         for step in range(steps):
             monkeypatch.setattr(
@@ -1278,7 +1245,7 @@ def test_writes_after_an_import_collide_with_no_imported_id(
         for table in ("environment", "dep_fp", "observation")
     }
     with pgdb.open() as storage:
-        new_env, _ = storage.fetch_or_create_environment("after-import", "pkgs", "3.12")
+        new_env, _ = storage.fetch_or_create_environment("after-import", "3.12")
         for env_id in (envs[0], new_env):
             storage.record_observations(
                 env_id,
@@ -1295,6 +1262,54 @@ def test_writes_after_an_import_collide_with_no_imported_id(
     assert len(new_obs) == 2 and min(row[0] for row in new_obs) > top["observation"]
     new_fps = pgdb.sql("SELECT id FROM dep_fp WHERE filename = 'new.py'")
     assert new_fps and new_fps[0][0] > top["dep_fp"]
+
+
+def test_an_import_collapses_each_group_to_its_newest_environment(
+    tmp_path, pgdb, monkeypatch
+):
+    source = tmp_path / "source.sqlite"
+    envs, trees = sqlite_history(source, 7, monkeypatch)
+    # as clients that keyed environments by their packages left them: one group of three
+    # (an older one of them holding ""), and one of another Python version
+    con = sqlite3.connect(str(source))
+    for env_id, packages, python in (
+        (envs[0], "", "3.12"),
+        (envs[1], "a 1.0", "3.12"),
+        (envs[2], "a 1.1", "3.11"),
+    ):
+        con.execute(
+            "UPDATE environment SET name = 'e', system_packages = ?, python_version = ? "
+            "WHERE id = ?",
+            (packages, python, env_id),
+        )
+    con.commit()
+    con.close()
+    assert imported(pgdb, source).returncode == 0
+    assert sorted(pgdb.sql("SELECT id, system_packages FROM environment")) == sorted(
+        [(envs[0], f"(superseded {envs[0]})"), (envs[1], ""), (envs[2], "")]
+    )
+    sqlite_db = dbmod.DB(str(source), readonly=True)
+    pg_db = pgdb.open()
+    try:
+        for python, newest in (("3.12", envs[1]), ("3.11", envs[2])):
+            result = pg_db.initiate_execution("e", python)
+            assert (result["exec_id"], result["packages_changed"]) == (newest, False)
+            deselected = 0
+            for current in trees:
+                decided = []
+                for storage in (sqlite_db, pg_db):
+                    decisions = storage.run_selection(
+                        lambda storage=storage, current=current: (
+                            selection.compute_selection(storage, newest, tree(current))
+                        )
+                    ).decisions
+                    decided.append({n: d.deselect for n, d in decisions.items()})
+                assert decided[0] == decided[1], (python, current)
+                deselected += sum(decided[1].values())
+            assert deselected, "the newest environment's records deselect"
+    finally:
+        sqlite_db.close()
+        pg_db.close()
 
 
 def test_a_second_import_is_refused_without_replace_and_equals_a_first_with_it(
@@ -1327,7 +1342,7 @@ def test_a_second_import_is_refused_without_replace_and_equals_a_first_with_it(
     assert warning < replaced.stderr.index("environment: ")  # before it starts
     assert target_state(pgdb, columns) == first
     with pgdb.open() as storage:  # the id generators moved past the ids again
-        env_id, _ = storage.fetch_or_create_environment("after-replace", "pkgs", "3.12")
+        env_id, _ = storage.fetch_or_create_environment("after-replace", "3.12")
         storage.record_observations(
             env_id, [observation("t", [dep("z.py", (1,), [0])])]
         )

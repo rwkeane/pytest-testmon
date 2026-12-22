@@ -559,12 +559,14 @@ class Storage(abc.ABC):  # pylint: disable=too-many-public-methods
     def initiate_execution(
         self,
         environment_name,
-        system_packages,
         python_version,
         execution_metadata=None,
         project="",
     ):
-        """{"exec_id", "filenames", "packages_changed"} of the environment (created if new)."""
+        """{"exec_id", "filenames", "packages_changed"} of the environment (created if new).
+
+        An environment is (project, name, python_version); installed packages are not part
+        of it. packages_changed means only that the Python version changed."""
 
     @abc.abstractmethod
     def environment_ids(self, name):
@@ -1121,20 +1123,20 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
 
     # ---------------------------------------------------------------- environments
 
-    def fetch_or_create_environment(
-        self, environment_name, system_packages, python_version, project=""
-    ):
+    def fetch_or_create_environment(self, environment_name, python_version, project=""):
         """Return (env_id, packages_changed). Environments are never deleted here.
 
-        packages_changed is True when this exact environment is new but the same
-        (project, name) was seen with other packages/Python (upstream's "packages changed").
+        An environment is (project, name, python_version). Installed packages are not part
+        of it: its system_packages column is always "". packages_changed is True when this
+        environment is new but the same (project, name) was seen with another Python
+        version (upstream's "packages changed").
+
+        A database written while packages were part of the identity holds environments
+        keyed by their packages. The first run of a (project, name, python_version) that
+        has no "" environment adopts the newest (highest id) of them, records included;
+        the older ones age out through gc.
         """
-        key = (
-            project or "",
-            environment_name,
-            system_packages or "",
-            python_version or "",
-        )
+        key = (project or "", environment_name, "", python_version or "")
         rows = self._read(
             "SELECT id, last_used_at FROM environment WHERE project = ? AND name = ? "
             "AND system_packages = ? AND python_version = ?",
@@ -1150,9 +1152,16 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
                 "AND system_packages = ? AND python_version = ?",
                 key,
             ).fetchone()
+            if row is None:  # adopt the newest environment keyed by its packages
+                row = con.execute(
+                    "SELECT id FROM environment WHERE project = ? AND name = ? "
+                    "AND python_version = ? ORDER BY id DESC LIMIT 1",
+                    (key[0], key[1], key[3]),
+                ).fetchone()
             if row:
                 con.execute(
-                    "UPDATE environment SET last_used_at = ? WHERE id = ?",
+                    "UPDATE environment SET system_packages = '', last_used_at = ? "
+                    "WHERE id = ?",
                     (timestamp, row[0]),
                 )
                 return row[0], False
@@ -1172,13 +1181,12 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
     def initiate_execution(  # pylint: disable=unused-argument
         self,
         environment_name,
-        system_packages,
         python_version,
         execution_metadata=None,
         project="",
     ):
         exec_id, packages_changed = self.fetch_or_create_environment(
-            environment_name, system_packages, python_version, project=project
+            environment_name, python_version, project=project
         )
         return {
             "exec_id": exec_id,
