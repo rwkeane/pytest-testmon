@@ -185,8 +185,8 @@ def pytest_addoption(parser):
         default=None,
         metavar="PATH",
         help=(
-            "Use the shared database at PATH (overrides TESTMON_SHARED_DB and the "
-            "testmon_shared_db ini option)."
+            "Use the shared database at PATH, or the PostgreSQL one pg-service:NAME "
+            "(overrides TESTMON_SHARED_DB and the testmon_shared_db ini option)."
         ),
     )
     group.addoption(
@@ -292,12 +292,15 @@ def init_testmon_data(config: Config):
             return
 
     settings = config.testmon_settings
-    location = resolve_db_location(
-        rootdir,
-        cli_value=config.getoption("testmon_shared_db"),
-        ini_value=settings.get("shared_db"),
-        source=settings.source("shared_db") or "ini",
-    )
+    try:
+        location = resolve_db_location(
+            rootdir,
+            cli_value=config.getoption("testmon_shared_db"),
+            ini_value=settings.get("shared_db"),
+            source=settings.source("shared_db") or "ini",
+        )
+    except ValueError as exc:  # a malformed locator
+        raise pytest.UsageError(f"testmon: {exc}") from exc
     config.testmon_db_location = location
     timeout = settings.get("db_timeout", db.DEFAULT_TIMEOUT)
     use_snapshots = settings.get("ignore_collect", True)

@@ -15,10 +15,16 @@ Precedence for the database location (first match wins):
 
 The fork-specific names keep an unforked testmon that inherits the environment away from the
 shared file. Paths expand ``~`` and ``$VARS``; relative paths are relative to the rootdir.
+
+A shared location is either a path (SQLite) or ``pg-service:NAME`` (PostgreSQL): the libpq
+services ``NAME-write`` (the main) and ``NAME-read`` (the local copy, then the main), found in
+the libpq service file. The tag is recognised before any path expansion. A malformed service
+locator, or a URI (a locator holds no address or credential), is a usage error (ValueError).
 """
 
 import configparser
 import os
+import re
 from dataclasses import dataclass
 
 LOCAL_DB_FILENAME = ".testmondata"
@@ -27,6 +33,15 @@ LOCAL_DB_ENV = "TESTMON_DATAFILE"
 REPORT_ENV = "TESTMON_REPORT"
 VERIFIED_TREE_ENV = "TESTMON_VERIFIED_TREE"
 
+PG_SERVICE_PREFIX = "pg-service:"
+# libpq service names are section names of an ini file; keep them to a safe alphabet
+_SERVICE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_URI = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+# hours a read-only copy's newest replayed commit may be old for it to select while the main
+# is unreachable (0: never)
+DEFAULT_STANDBY_MAX_AGE_HOURS = 24.0
+
 FALLBACK_RUN_ALL = "run-all"
 FALLBACK_ERROR = "error"
 FALLBACK_POLICIES = (FALLBACK_RUN_ALL, FALLBACK_ERROR)
@@ -34,9 +49,17 @@ FALLBACK_POLICIES = (FALLBACK_RUN_ALL, FALLBACK_ERROR)
 # name -> (type, help). Each is settable from the conftest hook (as `name`) or as the ini
 # option `testmon_<name>`. Every ini option defaults to "" (= not set; testmon's default).
 SETTINGS = {
-    "shared_db": (str, "path of the shared testmon database"),
+    "shared_db": (
+        str,
+        "the shared testmon database: a path, or pg-service:NAME (PostgreSQL)",
+    ),
     "db_fallback": (str, "when the database is unusable: error (default) or run-all"),
     "db_timeout": (float, "seconds to wait for a database lock (default 30)"),
+    "standby_max_age": (
+        float,
+        "hours a PostgreSQL copy's newest record may be old for it to select while the "
+        "main is unreachable (default 24; 0: never)",
+    ),
     "project": (str, "namespace for this project's data in a shared database"),
     "retention_days": (float, "days an unused observation is kept (default 60)"),
     "max_versions": (int, "observations kept per test and environment (default 32)"),
@@ -127,14 +150,58 @@ def build_settings(hook_values=None, ini_getter=None):
             values[name] = (_coerce(name, raw, "ini"), "ini")
     if "db_fallback" in values:
         resolve_fallback(None, values["db_fallback"][0])  # validates
+    if "shared_db" in values:
+        parse_locator(values["shared_db"][0])  # validates a tagged locator
     return Settings(values)
 
 
 @dataclass(frozen=True)
 class DbLocation:
+    """Where the database is. path is the file, or the locator itself for a service.
+
+    service is the libpq service base name of a PostgreSQL location (None for SQLite).
+    """
+
     path: str
     shared: bool
     source: str
+    service: str = None
+
+    @property
+    def kind(self):
+        return "postgres" if self.service else "sqlite"
+
+
+def parse_locator(value):
+    """The service NAME of a "pg-service:NAME" locator, or None for a path.
+
+    Raises ValueError for a malformed service locator or an address (URI): a locator names
+    a libpq service and holds no address or credential.
+    """
+    text = os.fspath(value).strip()
+    if text.startswith(PG_SERVICE_PREFIX):
+        name = text[len(PG_SERVICE_PREFIX) :]
+        if not _SERVICE_NAME.match(name):
+            raise ValueError(
+                f"malformed database locator {text!r}: expected pg-service:NAME, NAME made "
+                "of letters, digits, '_', '.' and '-' (the libpq services NAME-write and "
+                "NAME-read)"
+            )
+        return name
+    if _URI.match(text):
+        raise ValueError(
+            f"database locator {text!r} is an address; name a libpq service instead "
+            "(pg-service:NAME), whose entries hold the address and credentials"
+        )
+    return None
+
+
+def location_for(value, rootdir, source):
+    """A shared DbLocation for a configured value: a service locator or a path."""
+    service = parse_locator(value)
+    if service is not None:
+        return DbLocation(PG_SERVICE_PREFIX + service, True, source, service)
+    return DbLocation(expand_path(value, rootdir), True, source)
 
 
 def expand_path(value, rootdir):
@@ -147,16 +214,17 @@ def expand_path(value, rootdir):
 def resolve_db_location(
     rootdir, cli_value=None, ini_value=None, environ=None, source="ini"
 ):
-    """ini_value is the configured shared_db (source: "ini" or "conftest")."""
+    """ini_value is the configured shared_db (source: "ini" or "conftest").
+
+    Raises ValueError for a malformed locator (see parse_locator).
+    """
     environ = os.environ if environ is None else environ
     if cli_value:
-        return DbLocation(expand_path(cli_value, rootdir), True, "cli")
+        return location_for(cli_value, rootdir, "cli")
     if environ.get(SHARED_DB_ENV):
-        return DbLocation(
-            expand_path(environ[SHARED_DB_ENV], rootdir), True, f"env:{SHARED_DB_ENV}"
-        )
+        return location_for(environ[SHARED_DB_ENV], rootdir, f"env:{SHARED_DB_ENV}")
     if ini_value:
-        return DbLocation(expand_path(ini_value, rootdir), True, source)
+        return location_for(ini_value, rootdir, source)
     if environ.get(LOCAL_DB_ENV):
         return DbLocation(
             os.path.abspath(os.path.join(rootdir or "", environ[LOCAL_DB_ENV])),

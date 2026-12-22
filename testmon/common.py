@@ -46,15 +46,96 @@ def _inside(path, real_root):
     return path == real_root or path.startswith(real_root.rstrip(os.sep) + os.sep)
 
 
+# A stage (a directory holding this testmon, its plugin metadata and its database driver,
+# put first on sys.path through pytest's `pythonpath`) is marked by this JSON note at its
+# root: {"python": "MAJOR.MINOR", ...}, the Python version it was built for.
+STAGE_NOTE = "testmon-stage.json"
+
+
+def _site_directories():
+    import site  # pylint: disable=import-outside-toplevel
+
+    directories = set()
+    try:
+        directories.update(site.getsitepackages())
+    except AttributeError:  # pragma: no cover (virtualenv's old site.py)
+        pass
+    user_site = getattr(site, "getusersitepackages", lambda: None)()
+    if user_site:
+        directories.add(user_site)
+    return {os.path.realpath(directory) for directory in directories}
+
+
+def stage_root(package_file=None):
+    """The stage directory testmon was imported from, or None.
+
+    A stage is the directory holding the testmon package when it carries STAGE_NOTE and is
+    not one of the interpreter's own site directories.
+    """
+    if package_file is None:
+        import testmon  # pylint: disable=import-outside-toplevel
+
+        package_file = testmon.__file__
+    root = os.path.dirname(os.path.dirname(os.path.realpath(package_file)))
+    if not os.path.isfile(os.path.join(root, STAGE_NOTE)):
+        return None
+    if root in _site_directories():
+        return None
+    return root
+
+
+def stage_python(root):
+    """The "MAJOR.MINOR" a stage was built for, or None when its note says nothing usable."""
+    try:
+        with open(os.path.join(root, STAGE_NOTE), encoding="utf-8") as file:
+            note = json.load(file)
+        return str(note["python"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def inactive_reason(root=None, find_spec=importlib.util.find_spec):
+    """Why the plugin cannot work in this interpreter, or None when it can.
+
+    Without coverage testmon cannot record anything; a stage built for another Python
+    version holds a driver compiled for it. The plugin entry registers nothing then.
+    """
+    if find_spec("coverage") is None:
+        return "coverage is not installed in this environment"
+    root = stage_root() if root is None else root
+    if root:
+        built_for = stage_python(root)
+        running = f"{sys.version_info.major}.{sys.version_info.minor}"
+        if built_for != running:
+            return (
+                f"the testmon stage {root} was built for Python {built_for}, "
+                f"this is Python {running}"
+            )
+    return None
+
+
+def _dist_base(dist):
+    try:
+        return os.path.realpath(str(dist.locate_file("")))
+    except (OSError, TypeError, ValueError, NotImplementedError):
+        return None
+
+
 def get_system_packages_raw(rootdir=None):
     """(name, version) of installed distributions.
 
     Distributions installed in editable mode from inside rootdir (the project under test)
     are left out: coverage tracks their source already, and their version often changes
     with every commit (setuptools-scm, hatch-vcs), which would invalidate everything.
+    Distributions that live in testmon's own stage directory (testmon and its driver) are
+    left out too: the stage is not part of the environment. Everything installed in the
+    environment itself counts, a driver included.
     """
     real_root = os.path.realpath(rootdir) if rootdir else None
+    stage = stage_root()
     for dist in importlib.metadata.distributions():
+        if stage and _dist_base(dist) == stage:
+            continue
         if real_root:
             location = editable_location(dist)
             if location and _inside(location, real_root):

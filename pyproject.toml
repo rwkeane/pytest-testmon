@@ -36,11 +36,17 @@ Homepage = "https://testmon.org"
 Source = "https://github.com/tarpas/pytest-testmon"
 
 [project.entry-points.pytest11]
-pytest-testmon = "testmon.pytest_testmon"
+pytest-testmon = "testmon.entry"
 
 [project.scripts]
 testmon-admin = "testmon.admin:main"
 testmon-verify = "testmon.verify:main"
+
+[project.optional-dependencies]
+postgres = [
+    "psycopg>=3.2",
+    "psycopg-binary>=3.2",
+]
 
 [tool.setuptools]
 packages = ["testmon"]
