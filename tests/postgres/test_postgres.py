@@ -1434,7 +1434,10 @@ def test_check_passes_on_a_healthy_pair_and_names_each_fault(cluster, relays):
         result = admin("--db", test_db.locator, "--json", "check")
         return result.returncode, json.loads(result.stdout)
 
-    assert check(cluster.new_database()) == (
+    healthy = cluster.new_database()
+    assert check(healthy) == (0, {"ok": True, "integrity_check": ["ok"]})
+    deep = admin("--db", healthy.locator, "--json", "check", "--dependencies")
+    assert (deep.returncode, json.loads(deep.stdout)) == (
         0,
         {"ok": True, "integrity_check": ["ok"]},
     )

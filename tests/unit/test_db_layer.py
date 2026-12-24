@@ -710,3 +710,21 @@ class TestBackup:
         database.restore_from(str(backup))
         assert set(database.all_test_executions(database.env_id)) == {"t"}
         assert database.integrity_check() == ["ok"]
+
+
+class TestIntegrityCheck:
+    def test_the_dependency_scan_runs_only_on_request(self, database):
+        database.record_observations(
+            database.env_id,
+            [observation("t", [dep("a.py", V1, [0]), dep("b.py", V1, [0])])],
+        )
+        assert database.integrity_check(dependencies=True) == ["ok"]
+        (obs_id,) = database.con.execute("SELECT id FROM observation").fetchone()
+        database.con.execute(
+            "DELETE FROM observation_dep WHERE fp_id = "
+            "(SELECT min(fp_id) FROM observation_dep)"
+        )
+        assert database.integrity_check() == ["ok"]
+        assert database.integrity_check(dependencies=True) == [
+            f"observation {obs_id} lacks dependencies"
+        ]

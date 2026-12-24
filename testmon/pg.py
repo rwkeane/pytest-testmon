@@ -53,6 +53,7 @@ except ImportError:  # pragma: no cover (exercised in a subprocess without the d
 
 CONNECT_TIMEOUT = 3  # seconds a host (libpq connect_timeout; libpq's minimum is 2)
 PROBE_TIMEOUT = 5.0
+DEPENDENCY_SCAN_TIMEOUT = 3600.0  # seconds: check --dependencies reads every row
 CATCH_UP_WAIT = 5.0
 SELECTION_BUDGET = 300.0
 RECONNECT_COOLDOWN = 60.0
@@ -1835,17 +1836,16 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
     def checkpoint(self, mode="TRUNCATE"):
         raise DbError("unsupported", "PostgreSQL has no SQLite checkpoint")
 
-    def integrity_check(self):
+    def integrity_check(self, dependencies=False):
         """["ok"], or the problems found: a service that does not answer, a read service
         without a compatible schema (an open already refuses a schema or identity the main
-        and the read service do not share), observations without all their dependencies."""
+        and the read service do not share), and with dependencies, observations without
+        all their dependencies: a scan of every dependency row, bounded by
+        DEPENDENCY_SCAN_TIMEOUT instead of the open's timeout."""
         problems = self._service_problems()
-        rows = self._read(
-            "SELECT o.id FROM observation o LEFT JOIN observation_dep od "
-            "ON od.observation_id = o.id GROUP BY o.id, o.dep_count "
-            "HAVING count(od.fp_id) <> o.dep_count LIMIT 100"
-        )
-        problems += [f"observation {row[0]} lacks dependencies" for row in rows]
+        if dependencies:
+            rows = self._read(dbmod.MISSING_DEPENDENCIES, bound=DEPENDENCY_SCAN_TIMEOUT)
+            problems += [f"observation {row[0]} lacks dependencies" for row in rows]
         return problems or ["ok"]
 
     def _service_problems(self):

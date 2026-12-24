@@ -45,6 +45,13 @@ APPLICATION_ID = 0x544D4F4E
 FINGERPRINT_ALGO_VERSION = 1
 
 DEFAULT_TIMEOUT = 30.0
+
+#: Observations whose dependency rows do not number their dep_count (at most 100).
+MISSING_DEPENDENCIES = (
+    "SELECT o.id FROM observation o LEFT JOIN observation_dep od "
+    "ON od.observation_id = o.id GROUP BY o.id, o.dep_count "
+    "HAVING count(od.fp_id) <> o.dep_count LIMIT 100"
+)
 WRITE_ATTEMPTS = 3
 
 DAY = 24 * 3600.0
@@ -642,8 +649,10 @@ class Storage(abc.ABC):  # pylint: disable=too-many-public-methods
         """(busy, log frames, checkpointed frames)."""
 
     @abc.abstractmethod
-    def integrity_check(self):
-        """["ok"], or the problems found."""
+    def integrity_check(self, dependencies=False):
+        """["ok"], or the problems found. dependencies: also find observations without
+        all their dependencies, a scan of every dependency row (slow on a large database,
+        so only on request)."""
 
     @abc.abstractmethod
     def backup(self, dest_path):
@@ -1655,8 +1664,14 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
     def checkpoint(self, mode="TRUNCATE"):
         return tuple(self._read(f"PRAGMA wal_checkpoint({mode})")[0])
 
-    def integrity_check(self):
-        return [row[0] for row in self._read("PRAGMA integrity_check")]
+    def integrity_check(self, dependencies=False):
+        problems = [row[0] for row in self._read("PRAGMA integrity_check")]
+        if dependencies:
+            problems = [p for p in problems if p != "ok"] + [
+                f"observation {row[0]} lacks dependencies"
+                for row in self._read(MISSING_DEPENDENCIES)
+            ]
+        return problems or ["ok"]
 
     def backup(self, dest_path):
         """Consistent online copy (sqlite backup API) to dest_path (private permissions)."""

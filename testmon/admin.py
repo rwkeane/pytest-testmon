@@ -5,9 +5,11 @@
     init                       create the shared database (once per machine; for
                                PostgreSQL, the schema and identity on the main)
     stats                      row counts, file sizes (SQLite), sessions
-    check                      SQLite: PRAGMA integrity_check; PostgreSQL: both services
-                               answer, the schema is compatible, the identities agree
-                               (exit 1 when not ok)
+    check [--dependencies]     SQLite: PRAGMA integrity_check; PostgreSQL: both services
+                               answer, the schema is compatible, the identities agree;
+                               --dependencies also finds observations without all their
+                               dependencies, a scan of every dependency row (minutes on a
+                               large database) (exit 1 when not ok)
     gc [--aggressive] [--retention-days N] [--max-versions N]
     checkpoint                 WAL checkpoint (TRUNCATE)                    SQLite only
     backup DEST                consistent online copy (safe while tests run) SQLite only
@@ -167,7 +169,7 @@ def cmd_stats(args):
 def cmd_check(args):
     try:
         with open_db(args) as database:
-            result = database.integrity_check()
+            result = database.integrity_check(dependencies=args.dependencies)
     except dbmod.DbError as exc:
         emit(args, {"ok": False, "error": str(exc)}, f"not ok: {exc}")
         return 1
@@ -383,7 +385,13 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init").set_defaults(func=cmd_init)
     sub.add_parser("stats").set_defaults(func=cmd_stats)
-    sub.add_parser("check").set_defaults(func=cmd_check)
+    check_parser = sub.add_parser("check")
+    check_parser.add_argument(
+        "--dependencies",
+        action="store_true",
+        help="also find observations without all their dependencies (scans every row)",
+    )
+    check_parser.set_defaults(func=cmd_check)
     gc_parser = sub.add_parser("gc")
     gc_parser.add_argument("--aggressive", action="store_true")
     gc_parser.add_argument(
