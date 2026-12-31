@@ -57,8 +57,9 @@ path, a new machine, deleted), `pytest --testmon` stops with an error that shows
 | `db_fallback` | `testmon_db_fallback` | `error` (or `run-all`) |
 | `db_timeout` | `testmon_db_timeout` | 30 (seconds to wait for a lock) |
 | `project` | `testmon_project` | "" (namespace inside a database shared by projects) |
-| `retention_days` | `testmon_retention_days` | 60 |
-| `max_versions` | `testmon_max_versions` | 32 |
+| `retention_days` | `testmon_retention_days` | 14 (days an unused observation is kept) |
+| `max_versions` | `testmon_max_versions` | none (every version of a test is kept) |
+| `memo_retention_days` | `testmon_memo_retention_days` | 7 (days a fingerprint match is remembered) |
 | `gc_interval_hours` | `testmon_gc_interval_hours` | 6 |
 | `ignore_collect` | `testmon_ignore_collect` | true |
 
@@ -111,7 +112,8 @@ Branch names, commit SHAs, mtimes and checkout paths play no part, which has the
   `.git` all reuse each other's records.
 
 **Environments.** Observations are kept per environment: the project (`project`), the
-environment name (`--testmon-env`, default `default`) and the Python version. Installed
+environment name (`--testmon-env`, default `default`) and the Python minor version
+(`3.12`: its patch releases share one environment). Installed
 packages are not part of it (upstream keys environments by them too). Upgrading,
 downgrading, adding or removing a package therefore reuses the environment and its records,
 and testmon does not notice the change. A test that depends on a package's version keeps
@@ -119,13 +121,25 @@ its old result until its own code changes. Managing such a mismatch is the user'
 give configurations that must not share records their own `--testmon-env`, run
 `--testmon-noselect` after a change that matters, and rely on CI's full runs to catch what
 slips through. The `testmon_ignore_dependencies` ini option is still accepted, and has no
-effect. A new Python version starts a new environment with no records, and the run says
-that the Python version changed (the report's `environment.packages_changed`).
+effect. A new Python minor version starts a new environment with no records, and the run
+says that the Python version changed (the report's `environment.packages_changed`).
+
+Older clients kept each patch release apart (`3.12.0`, `3.12.12`). The first run of an
+environment, and its first run each day after (one that finds it unused for a day), folds
+those environments into it: with no environment of its own yet, the one of them holding the
+most observations becomes it. Every observation of the others that it lacks joins it; where
+both hold one of a test with the same dependencies, it keeps the newer outcome (by
+`last_seen_at`), as recording the test again would. Their collection snapshots join it too.
+Each folded environment is renamed `(folded <id> into <id>)` in its `system_packages`, out
+of every key, and `gc` removes it with what stayed in it once that passes `retention_days`.
+So a run selects from the records of every patch release, as each of them selected before.
 
 A database written while packages were part of the identity holds one environment per
-package list. The first run of a (project, name, Python version) that has no environment
-of the new form adopts the newest of them (the highest id), records included. The others
-are no longer used, and `gc` removes them once their observations pass `retention_days`.
+package list. The first run of a (project, name, Python minor version) that has no
+environment of the new form, nor one of a patch release, adopts the newest of them (the
+highest id), of that minor version or a patch release of it, records included (SQLite
+only). The others are no longer used, and `gc` removes them once their observations pass
+`retention_days`.
 
 Whole test files are skipped at collection when every test that file produced last time
 (recorded per file content, conftest.py files on its path and pytest config) is deselected.
@@ -270,10 +284,11 @@ None is required routinely:
   on older branches) working.
 * Cleanup runs at most every `testmon_gc_interval_hours` (default 6), in short transactions,
   at the end of some session:
-  * Observations unused for `testmon_retention_days` (default 60) are dropped, as are
-    versions beyond `testmon_max_versions` per test (default 32) and superseded failures
-    after 7 days.
-  * Unreferenced fingerprints and old cache rows are dropped.
+  * Observations unused for `testmon_retention_days` (default 14) are dropped, as are
+    superseded failures after 7 days and, when `testmon_max_versions` is set, the
+    versions of a test beyond it (by default every version is kept: retention bounds them).
+  * Unreferenced fingerprints are dropped, and so are fingerprint matches older than
+    `testmon_memo_retention_days` (default 7) and other old cache rows.
 * Restarts change nothing. The database is an ordinary WAL-mode SQLite file (synchronous=NORMAL).
 
 `testmon-admin` (use `--db PATH`, or `--rootdir` to find it like pytest does):

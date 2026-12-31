@@ -61,8 +61,16 @@ SETTINGS = {
         "main is unreachable (default 24; 0: never)",
     ),
     "project": (str, "namespace for this project's data in a shared database"),
-    "retention_days": (float, "days an unused observation is kept (default 60)"),
-    "max_versions": (int, "observations kept per test and environment (default 32)"),
+    "retention_days": (float, "days an unused observation is kept (default 14)"),
+    "max_versions": (
+        int,
+        "observations kept per test and environment (default: every one; retention "
+        "bounds them)",
+    ),
+    "memo_retention_days": (
+        float,
+        "days a fingerprint match of the selection is remembered (default 7)",
+    ),
     "gc_interval_hours": (float, "hours between automatic cleanups (default 6)"),
     "ignore_collect": (
         bool,

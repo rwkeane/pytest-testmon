@@ -628,7 +628,7 @@ class TestEnvironments:
             ).lastrowid
 
         older = insert("a 1.0", "3.12")
-        newest = insert("a 1.1", "3.12")
+        newest = insert("a 1.1", "3.12.12")  # a patch release, as clients keyed them
         other_python = insert("a 1.1", "3.11")
         database.record_observations(
             older, [observation("old", [dep("a.py", V1, [0])])]
@@ -657,6 +657,182 @@ class TestEnvironments:
         a, _ = database.fetch_or_create_environment("default", "3.12", project="a")
         b, _ = database.fetch_or_create_environment("default", "3.12", project="b")
         assert a != b
+
+    @pytest.mark.parametrize(
+        "given, key",
+        [
+            ("3.12.0", "3.12"),
+            ("3.12.12", "3.12"),
+            ("3.13.0rc1", "3.13"),
+            ("3.12", "3.12"),
+            ("", ""),
+            (None, ""),
+            ("pypy", "pypy"),
+        ],
+    )
+    def test_python_key_is_the_minor_version(self, given, key):
+        assert dbmod.python_key(given) == key
+
+    def test_patch_releases_share_one_environment(self, database):
+        first, changed = database.fetch_or_create_environment("e", "3.12.0")
+        assert not changed
+        assert database.fetch_or_create_environment("e", "3.12.12") == (first, False)
+        assert database.fetch_or_create_environment("e", "3.12") == (first, False)
+        assert (
+            database.con.execute(
+                "SELECT python_version FROM environment WHERE id = ?", (first,)
+            ).fetchone()[0]
+            == "3.12"
+        )
+        other, changed = database.fetch_or_create_environment("e", "3.13.1")
+        assert other != first and changed
+
+    @staticmethod
+    def old_client_environment(database, python, name="e"):
+        """An environment as a client that kept patch releases apart made it."""
+        timestamp = dbmod.now()
+        return database.con.execute(
+            "INSERT INTO environment (project, name, system_packages, python_version, "
+            "created_at, last_used_at) VALUES ('', ?, '', ?, ?, ?) RETURNING id",
+            (name, python, timestamp, timestamp),
+        ).fetchone()[0]
+
+    def environments(self, database, name="e"):
+        return dict(
+            database.con.execute(
+                "SELECT id, system_packages FROM environment WHERE name = ?", (name,)
+            ).fetchall()
+        )
+
+    def test_patch_releases_are_folded_into_one(self, database, clock):
+        small = self.old_client_environment(database, "3.12.0")
+        large = self.old_client_environment(database, "3.12.12")
+        database.record_observations(
+            small,
+            [
+                observation("only_small", [dep("a.py", V1, [0])]),
+                observation("same", [dep("a.py", V1, [0])], failed=True),
+                observation("differs", [dep("a.py", V1, [0])]),
+            ],
+        )
+        database.record_collection_snapshots(
+            small, [("test_a.py", "c", ["only_small"])]
+        )
+        clock.advance(1)
+        database.record_observations(
+            large,
+            [
+                observation("only_large", [dep("a.py", V1, [0])]),
+                observation("same", [dep("a.py", V1, [0])]),
+                observation("differs", [dep("a.py", V2, [1])]),
+                observation("extra", [dep("b.py", V1, [0])]),
+            ],
+        )
+        env, changed = database.fetch_or_create_environment("e", "3.12.12")
+        assert env == large and not changed  # it holds the most
+        executions = database.all_test_executions(env)
+        assert set(executions) == {
+            "only_small",
+            "only_large",
+            "same",
+            "differs",
+            "extra",
+        }
+        assert not executions["same"]["failed"]  # large's, the newer
+        assert count(database, "observation", "WHERE env_id = ?", (env,)) == 6
+        # what small held of a test with the same dependencies stays with it, for gc
+        assert count(database, "observation", "WHERE env_id = ?", (small,)) == 1
+        assert self.environments(database) == {
+            large: "",
+            small: f"(folded {small} into {large})",
+        }
+        assert count(database, "collection_snapshot", "WHERE env_id = ?", (env,)) == 1
+        assert database.fetch_or_create_environment("e", "3.12.0") == (env, False)
+        assert database.fetch_or_create_environment("e", "3.12") == (env, False)
+
+    def test_a_folded_observation_brings_its_newer_outcome(self, database, clock):
+        large = self.old_client_environment(database, "3.12.12")
+        small = self.old_client_environment(database, "3.12.0")
+        database.record_observations(
+            large,
+            [
+                observation("same", [dep("a.py", V1, [0])], duration=1.0),
+                observation("other", [dep("b.py", V1, [0])]),
+            ],
+        )
+        clock.advance(2)
+        database.record_observations(
+            small,
+            [observation("same", [dep("a.py", V1, [0])], failed=True, duration=2.0)],
+        )
+        env, _ = database.fetch_or_create_environment("e", "3.12")
+        assert env == large
+        rows = database.con.execute(
+            "SELECT failed, duration, last_seen_at FROM observation "
+            "WHERE env_id = ? AND test_name = 'same'",
+            (env,),
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [(1, 2.0, dbmod.now())]
+
+    def test_a_large_fold_takes_many_short_transactions(
+        self, database, clock, monkeypatch
+    ):
+        monkeypatch.setattr(dbmod, "GC_CHUNK", 2)
+        large = self.old_client_environment(database, "3.12.12")
+        small = self.old_client_environment(database, "3.12.0")
+        names = [f"t{i}" for i in range(9)]
+        database.record_observations(
+            large, [observation(name, [dep("a.py", V1, [0])]) for name in names]
+        )
+        clock.advance(1)
+        database.record_observations(
+            small,
+            [
+                observation(name, [dep("a.py", V1, [0])], failed=True)
+                for name in names[:5]
+            ]
+            + [observation(f"s{i}", [dep("a.py", V1, [0])]) for i in range(3)],
+        )
+        env, _ = database.fetch_or_create_environment("e", "3.12")
+        assert env == large
+        executions = database.all_test_executions(env)
+        assert len(executions) == 12
+        assert (
+            sorted(name for name, row in executions.items() if row["failed"])
+            == names[:5]
+        )
+        assert self.environments(database)[small] == f"(folded {small} into {large})"
+
+    def test_a_patch_release_made_later_is_folded_after_a_day(self, database, clock):
+        env, _ = database.fetch_or_create_environment("e", "3.12")
+        database.record_observations(env, [observation("t", [dep("a.py", V1, [0])])])
+        late = self.old_client_environment(database, "3.12.12")  # an older client's
+        database.record_observations(late, [observation("u", [dep("a.py", V1, [0])])])
+        assert database.fetch_or_create_environment("e", "3.12") == (env, False)
+        assert set(database.all_test_executions(env)) == {"t"}  # used within a day
+        clock.advance(1.5)
+        assert database.fetch_or_create_environment("e", "3.12") == (env, False)
+        assert set(database.all_test_executions(env)) == {"t", "u"}
+        assert self.environments(database) == {
+            env: "",
+            late: f"(folded {late} into {env})",
+        }
+
+    def test_other_minor_versions_and_names_are_not_folded(self, database):
+        others = [
+            self.old_client_environment(database, "3.13.0"),
+            self.old_client_environment(database, "3.1.2"),
+            self.old_client_environment(database, "3.12.0", name="f"),
+        ]
+        for other in others:
+            database.record_observations(
+                other, [observation("t", [dep("a.py", V1, [0])])]
+            )
+        env, _ = database.fetch_or_create_environment("e", "3.12")
+        assert env not in others and not database.all_test_executions(env)
+        for other in others:
+            assert database.all_test_executions(other)
+        assert set(self.environments(database).values()) == {""}
 
 
 class TestGc:
@@ -703,6 +879,40 @@ class TestGc:
         assert kept == newest
         assert count(database, "dep_fp") == 4
 
+    def test_every_version_is_kept_by_default(self, database, clock):
+        for value in range(40):
+            database.record_observations(
+                database.env_id, [observation("t", [dep("a.py", (value, 0), [0])])]
+            )
+            clock.advance(0.01)
+        assert dbmod.DEFAULT_MAX_VERSIONS is None
+        assert database.gc()["excess_versions"] == 0
+        assert count(database, "observation") == 40
+
+    def test_unused_observations_are_kept_two_weeks_by_default(self, database, clock):
+        database.record_observations(
+            database.env_id, [observation("t", [dep("a.py", V1, [0])])]
+        )
+        clock.advance(13)
+        assert database.gc()["expired_observations"] == 0
+        clock.advance(2)
+        assert database.gc()["expired_observations"] == 1
+        assert count(database, "observation") == 0
+
+    def test_the_memo_is_kept_a_week_by_default(self, database, clock):
+        database.record_observations(
+            database.env_id, [observation("t", [dep("a.py", V1, [0])])]
+        )
+        assert count(database, "fp_match") == 1
+        clock.advance(6)
+        database.gc()
+        assert count(database, "fp_match") == 1
+        clock.advance(2)
+        database.gc(memo_retention_days=30)
+        assert count(database, "fp_match") == 1
+        assert database.gc()["memo_rows"] == 1
+        assert count(database, "fp_match") == 0
+
     def test_superseded_dropped_after_a_week(self, database, clock):
         database.record_observations(
             database.env_id, [observation("t", [dep("a.py", V1, [0])], failed=True)]
@@ -726,7 +936,7 @@ class TestGc:
         unused_env, _ = database.fetch_or_create_environment("unused", "3.12")
         clock.advance(31)
         database.gc(retention_days=60)
-        assert count(database, "fp_match") == 0  # memo older than 30 days
+        assert count(database, "fp_match") == 0  # memo older than 7 days
         assert count(database, "session") == 0
         assert count(database, "observation") == 1
         clock.advance(30)

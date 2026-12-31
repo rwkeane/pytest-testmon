@@ -185,6 +185,7 @@ def cmd_gc(args):
             retention_days=args.retention_days,
             max_versions=args.max_versions,
             aggressive=args.aggressive,
+            memo_retention_days=args.memo_retention_days,
         )
         if location.service is None:  # a WAL checkpoint is SQLite's own
             database.checkpoint("TRUNCATE")
@@ -398,7 +399,13 @@ def build_parser():
         "--retention-days", type=float, default=dbmod.DEFAULT_RETENTION_DAYS
     )
     gc_parser.add_argument(
-        "--max-versions", type=int, default=dbmod.DEFAULT_MAX_VERSIONS
+        "--max-versions",
+        type=int,
+        default=dbmod.DEFAULT_MAX_VERSIONS,
+        help="observations kept per test and environment (default: every one)",
+    )
+    gc_parser.add_argument(
+        "--memo-retention-days", type=float, default=dbmod.DEFAULT_MEMO_RETENTION_DAYS
     )
     gc_parser.set_defaults(func=cmd_gc)
     sub.add_parser("checkpoint").set_defaults(func=cmd_checkpoint)

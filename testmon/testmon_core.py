@@ -266,11 +266,12 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         project="",
     ):
         """Internal method to initialize for local run. The environment is (project,
-        environment, python_version): installed packages are not part of it."""
+        environment, Python's major.minor): neither the patch release nor installed packages
+        are part of it."""
         self.environment = environment if environment else "default"
 
         if not python_version:
-            python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+            python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
 
         result = self.db.initiate_execution(
             self.environment,

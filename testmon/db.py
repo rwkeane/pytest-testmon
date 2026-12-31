@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import sqlite3
 import stat
 import sys
@@ -55,11 +56,12 @@ MISSING_DEPENDENCIES = (
 WRITE_ATTEMPTS = 3
 
 DAY = 24 * 3600.0
-DEFAULT_RETENTION_DAYS = 60
-DEFAULT_MAX_VERSIONS = 32
+DEFAULT_RETENTION_DAYS = 14
+# observations kept per test and environment; None: every one (retention bounds them)
+DEFAULT_MAX_VERSIONS = None
 DEFAULT_GC_INTERVAL_HOURS = 6
 SUPERSEDED_RETENTION_DAYS = 7
-MEMO_RETENTION_DAYS = 30
+DEFAULT_MEMO_RETENTION_DAYS = 7
 SESSION_RETENTION_DAYS = 30
 SNAPSHOTS_PER_FILE = 8
 GC_CHUNK = 5000
@@ -87,6 +89,23 @@ def parser_key():
     return (
         f"{FINGERPRINT_ALGO_VERSION}:{sys.version_info.major}.{sys.version_info.minor}"
     )
+
+
+_PATCH_RELEASE = re.compile(r"(\d+)\.(\d+)\..*", re.DOTALL)
+_MINOR_RELEASE = re.compile(r"\d+\.\d+")
+
+
+def python_key(python_version):
+    """The Python version of an environment's key: a patch release's major.minor ("3.12"
+    for "3.12.12"), so that patch releases share their records; any other value as given."""
+    match = _PATCH_RELEASE.fullmatch(python_version or "")
+    return f"{match[1]}.{match[2]}" if match else python_version or ""
+
+
+def patch_release_prefix(key):
+    """The prefix ("3.12.") of the patch releases a major.minor key holds, which older clients
+    kept apart; None for any other key."""
+    return key + "." if _MINOR_RELEASE.fullmatch(key) else None
 
 
 class TestmonDbException(Exception):
@@ -576,8 +595,9 @@ class Storage(abc.ABC):  # pylint: disable=too-many-public-methods
     ):
         """{"exec_id", "filenames", "packages_changed"} of the environment (created if new).
 
-        An environment is (project, name, python_version); installed packages are not part
-        of it. packages_changed means only that the Python version changed."""
+        An environment is (project, name, python_key(python_version)): patch releases of
+        Python share one, and installed packages are not part of it. packages_changed means
+        only that the Python version changed."""
 
     @abc.abstractmethod
     def environment_ids(self, name):
@@ -645,8 +665,10 @@ class Storage(abc.ABC):  # pylint: disable=too-many-public-methods
         retention_days=DEFAULT_RETENTION_DAYS,
         max_versions=DEFAULT_MAX_VERSIONS,
         aggressive=False,
+        memo_retention_days=DEFAULT_MEMO_RETENTION_DAYS,
     ):
-        """Bounded-growth cleanup; returns {what: number removed}."""
+        """Bounded-growth cleanup; returns {what: number removed}. max_versions None keeps
+        every version of a test (excess_versions 0)."""
 
     @abc.abstractmethod
     def checkpoint(self, mode="TRUNCATE"):
@@ -1141,17 +1163,24 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
     def fetch_or_create_environment(self, environment_name, python_version, project=""):
         """Return (env_id, packages_changed). Environments are never deleted here.
 
-        An environment is (project, name, python_version). Installed packages are not part
-        of it: its system_packages column is always "". packages_changed is True when this
-        environment is new but the same (project, name) was seen with another Python
-        version (upstream's "packages changed").
+        An environment is (project, name, python_key(python_version)): patch releases of
+        Python share one. Installed packages are not part of it: its system_packages column
+        is always "". packages_changed is True when this environment is new but the same
+        (project, name) was seen with another Python version (upstream's "packages
+        changed").
+
+        Older clients kept each patch release apart ("3.12.0", "3.12.12"). The first run
+        of an environment, and its first run each day after, folds them into it
+        (_fold_environments): with no environment of its own yet, the one of them holding
+        the most observations becomes it.
 
         A database written while packages were part of the identity holds environments
-        keyed by their packages. The first run of a (project, name, python_version) that
-        has no "" environment adopts the newest (highest id) of them, records included;
-        the older ones age out through gc.
+        keyed by their packages. The first run of an environment that has neither its own
+        nor a patch release's adopts the newest (highest id) of them, of its Python minor
+        version, records included; the older ones age out through gc.
         """
-        key = (project or "", environment_name, "", python_version or "")
+        key = (project or "", environment_name, "", python_key(python_version))
+        prefix = patch_release_prefix(key[3])
         rows = self._read(
             "SELECT id, last_used_at FROM environment WHERE project = ? AND name = ? "
             "AND system_packages = ? AND python_version = ?",
@@ -1162,23 +1191,46 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
 
         def body(con):
             timestamp = now()
+            sources = []
+            if prefix:
+                sources = [
+                    found[0]
+                    for found in con.execute(
+                        "SELECT id FROM environment WHERE project = ? AND name = ? "
+                        "AND system_packages = '' AND substr(python_version, 1, ?) = ? "
+                        "ORDER BY id",
+                        (key[0], key[1], len(prefix), prefix),
+                    )
+                ]
             row = con.execute(
                 "SELECT id FROM environment WHERE project = ? AND name = ? "
                 "AND system_packages = ? AND python_version = ?",
                 key,
             ).fetchone()
+            if row is None and sources:  # the patch release holding the most becomes it
+                counts = dict(
+                    con.execute(
+                        "SELECT env_id, count(*) FROM observation WHERE env_id IN "
+                        f"({', '.join('?' * len(sources))}) GROUP BY env_id",
+                        sources,
+                    ).fetchall()
+                )
+                row = (max(sources, key=lambda env: (counts.get(env, 0), env)),)
+                sources.remove(row[0])
             if row is None:  # adopt the newest environment keyed by its packages
                 row = con.execute(
                     "SELECT id FROM environment WHERE project = ? AND name = ? "
-                    "AND python_version = ? ORDER BY id DESC LIMIT 1",
-                    (key[0], key[1], key[3]),
+                    "AND (python_version = ? OR substr(python_version, 1, ?) = ?) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (key[0], key[1], key[3], len(prefix or ""), prefix),
                 ).fetchone()
             if row:
                 con.execute(
-                    "UPDATE environment SET system_packages = '', last_used_at = ? "
-                    "WHERE id = ?",
-                    (timestamp, row[0]),
+                    "UPDATE environment SET system_packages = '', python_version = ?, "
+                    "last_used_at = ? WHERE id = ?",
+                    (key[3], timestamp, row[0]),
                 )
+                self._fold_environments(con, row[0], sources)
                 return row[0], False
             other = con.execute(
                 "SELECT 1 FROM environment WHERE project = ? AND name = ? LIMIT 1",
@@ -1192,6 +1244,47 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
             return cursor.lastrowid, bool(other)
 
         return self._write(body)
+
+    @staticmethod
+    def _fold_environments(con, target, sources):
+        """Fold the environments sources (patch releases older clients kept apart) into
+        target, in con's transaction. An observation of theirs that target lacks joins it;
+        where both hold one (a test with the same dependencies), target's takes the newer
+        outcome (by last_seen_at), as recording it again would. Their collection snapshots
+        join target's, the newer winning. Each source is then renamed out of every key,
+        "(folded <id> into <target>)" in its system_packages, and left to gc with what
+        stayed in it (the observations target held already)."""
+        for source in sources:
+            con.execute(
+                "UPDATE observation SET failed = s.failed, duration = s.duration, "
+                "superseded = s.superseded, last_seen_at = s.last_seen_at, "
+                "last_used_at = max(observation.last_used_at, s.last_used_at) "
+                "FROM observation s WHERE observation.env_id = ? AND s.env_id = ? "
+                "AND s.test_name = observation.test_name "
+                "AND s.deps_hash = observation.deps_hash "
+                "AND s.last_seen_at > observation.last_seen_at",
+                (target, source),
+            )
+            con.execute(
+                "UPDATE observation SET env_id = ? WHERE env_id = ? AND NOT EXISTS ("
+                "SELECT 1 FROM observation t WHERE t.env_id = ? "
+                "AND t.test_name = observation.test_name "
+                "AND t.deps_hash = observation.deps_hash)",
+                (target, source, target),
+            )
+            con.execute(
+                "INSERT INTO collection_snapshot (env_id, filename, context_hash, "
+                "test_names, recorded_at) SELECT ?, filename, context_hash, test_names, "
+                "recorded_at FROM collection_snapshot WHERE env_id = ? "
+                "ON CONFLICT (env_id, filename, context_hash) DO UPDATE SET "
+                "test_names = excluded.test_names, recorded_at = excluded.recorded_at "
+                "WHERE excluded.recorded_at > collection_snapshot.recorded_at",
+                (target, source),
+            )
+            con.execute(
+                "UPDATE environment SET system_packages = ? WHERE id = ?",
+                (f"(folded {source} into {target})", source),
+            )
 
     def initiate_execution(  # pylint: disable=unused-argument
         self,
@@ -1601,6 +1694,7 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
         retention_days=DEFAULT_RETENTION_DAYS,
         max_versions=DEFAULT_MAX_VERSIONS,
         aggressive=False,
+        memo_retention_days=DEFAULT_MEMO_RETENTION_DAYS,
     ):
         """Bounded-growth cleanup in short chunked transactions. Never touches recent data."""
         timestamp = now()
@@ -1616,12 +1710,16 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
             "observation",
             (timestamp - (0 if aggressive else SUPERSEDED_RETENTION_DAYS) * DAY,),
         )
-        stats["excess_versions"] = self._delete_chunked(
-            "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY env_id, test_name "
-            "ORDER BY max(last_seen_at, last_used_at) DESC, id DESC) AS rn FROM observation) "
-            "WHERE rn > ?",
-            "observation",
-            (max_versions,),
+        stats["excess_versions"] = (
+            0
+            if max_versions is None
+            else self._delete_chunked(
+                "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY env_id, "
+                "test_name ORDER BY max(last_seen_at, last_used_at) DESC, id DESC) AS rn "
+                "FROM observation) WHERE rn > ?",
+                "observation",
+                (max_versions,),
+            )
         )
         stats["orphan_fingerprints"] = self._delete_chunked(
             "SELECT id FROM dep_fp f WHERE NOT EXISTS "
@@ -1633,7 +1731,7 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
             result = {}
             result["memo_rows"] = con.execute(
                 "DELETE FROM fp_match WHERE checked_at < ?",
-                (timestamp - (0 if aggressive else MEMO_RETENTION_DAYS) * DAY,),
+                (timestamp - (0 if aggressive else memo_retention_days) * DAY,),
             ).rowcount
             result["snapshots"] = con.execute(
                 "DELETE FROM collection_snapshot WHERE recorded_at < ? OR "

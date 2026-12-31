@@ -258,8 +258,13 @@ a stage when both hold:
   `{"python": "MAJOR.MINOR", ...}`;
 - it is not one of the interpreter's own site directories.
 
-**Environment identity.** An environment is its project, its name and its Python version;
-installed packages are not part of it (`docs/shared-db.md`, "Environments"). A stage, the
+**Environment identity.** An environment is its project, its name and its Python minor
+version; neither the patch release nor installed packages are part of it
+(`docs/shared-db.md`, "Environments", which says how the environments older clients kept
+per patch release are folded into it). On PostgreSQL the fold moves at most `GC_CHUNK`
+observations of each kind per transaction, and records the environment's use only once it
+is done, so that a fold of any size stays within `db_timeout` and one interrupted is taken
+up again by the next run that finds the environment unused for a day. A stage, the
 driver and any other package therefore leave an environment, and its records, as they were.
 A mismatch of installed packages between machines or runs is the user's to manage; CI's
 full runs catch what it breaks.
@@ -317,8 +322,9 @@ an environment's identity holds one environment per package list. The import col
 the environment runs use, records included. An older one that already had the new form is
 renamed `(superseded <id>)` in its `system_packages`, so the keys stay unique. The others
 are no longer used, and `gc` removes them once their observations pass `retention_days`.
-Every other record is copied exactly. PostgreSQL adopts nothing at run time: in a database
-that older clients filled directly, a client of this version starts new environments.
+Every other record is copied exactly. PostgreSQL adopts no environment keyed by packages at
+run time: in a database that older clients filled directly, a client of this version
+starts new environments for them (it folds only patch releases' environments).
 
 **All or nothing.** The load is one transaction on the main. A failure leaves the target as
 it was and exits 2.

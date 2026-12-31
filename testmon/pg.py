@@ -1280,14 +1280,54 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
 
     def fetch_or_create_environment(self, environment_name, python_version, project=""):
         """(env_id, packages_changed), as testmon.db's: an environment is (project, name,
-        python_version), and its system_packages is always ""."""
-        key = (project or "", environment_name, "", python_version or "")
+        python_key(python_version)), and its system_packages is always "".
+
+        Older clients kept each patch release apart ("3.12.0", "3.12.12"). The first run
+        of an environment, and its first run each day after, folds them into it
+        (_fold_environments): with no environment of its own yet, the one of them holding
+        the most observations becomes it, a change of its key alone."""
+        key = (project or "", environment_name, "", dbmod.python_key(python_version))
+        prefix = dbmod.patch_release_prefix(key[3])
         row = self._environment_row(key)
         if row and row["last_used_at"] > dbmod.now() - dbmod.LAST_USED_GRANULARITY:
             return row["id"], False
 
         def body(conn):
             timestamp = dbmod.now()
+            sources = []
+            if prefix:
+                # locked first: a concurrent first run waits here, then finds what this made
+                sources = [
+                    found[0]
+                    for found in conn.execute(
+                        "SELECT id FROM environment WHERE project = %s AND name = %s "
+                        "AND system_packages = '' AND substr(python_version, 1, %s) = %s "
+                        "ORDER BY id FOR UPDATE",
+                        (key[0], key[1], len(prefix), prefix),
+                    ).fetchall()
+                ]
+            if sources:
+                own = conn.execute(
+                    "SELECT id FROM environment WHERE "
+                    f"key_digest = {SCHEMA}.env_digest(%s, %s, %s, %s) AND project = %s "
+                    "AND name = %s AND system_packages = %s AND python_version = %s",
+                    key + key,
+                ).fetchone()
+                if own is not None:
+                    return own[0], False, sources
+                counts = dict(
+                    conn.execute(
+                        "SELECT env_id, count(*) FROM observation "
+                        "WHERE env_id = ANY(%s) GROUP BY env_id",
+                        (sources,),
+                    ).fetchall()
+                )
+                target = max(sources, key=lambda env: (counts.get(env, 0), env))
+                conn.execute(
+                    "UPDATE environment SET python_version = %s WHERE id = %s",
+                    (key[3], target),
+                )
+                return target, False, [env for env in sources if env != target]
             other = conn.execute(
                 "SELECT 1 FROM environment WHERE project = %s AND name = %s LIMIT 1",
                 key[:2],
@@ -1302,9 +1342,72 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
             ).fetchone()
             if tuple(result[1:5]) != key:
                 raise DbError("db_error", "environment key digest collision")
-            return result[0], bool(other) and bool(result[5])
+            return result[0], bool(other) and bool(result[5]), []
 
-        return self._write(body)
+        env_id, changed, sources = self._write(body)
+        if sources:
+            self._fold_environments(env_id, sources)
+        return env_id, changed
+
+    def _fold_environments(self, target, sources):
+        """Fold the environments sources (patch releases older clients kept apart) into
+        target, as testmon.db's DB._fold_environments, in transactions of at most GC_CHUNK
+        observations of each kind, so that none outlasts the db_timeout however large they
+        are. Then, in one: their collection snapshots join target's, each source leaves
+        every key, and target's use is recorded. Until then target's last use is as it was,
+        so that a fold interrupted part way is taken up again by the next run that finds it
+        unused for a day (or new); meanwhile runs select from what target holds."""
+        chunk = dbmod.GC_CHUNK
+        for source in sources:
+
+            def step(conn, source=source):
+                newer = conn.execute(
+                    "UPDATE observation t SET failed = s.failed, duration = s.duration, "
+                    "superseded = s.superseded, last_seen_at = s.last_seen_at, "
+                    "last_used_at = greatest(t.last_used_at, s.last_used_at) FROM ("
+                    " SELECT n.id AS target_id, o.failed, o.duration, o.superseded,"
+                    " o.last_seen_at, o.last_used_at FROM observation o"
+                    " JOIN observation n ON n.env_id = %s AND n.name_digest = o.name_digest"
+                    " AND n.test_name = o.test_name AND n.deps_hash = o.deps_hash"
+                    f" WHERE o.env_id = %s AND o.last_seen_at > n.last_seen_at LIMIT {chunk}"
+                    ") s WHERE t.id = s.target_id",
+                    (target, source),
+                ).rowcount
+                moved = conn.execute(
+                    "UPDATE observation SET env_id = %s WHERE id IN ("
+                    " SELECT o.id FROM observation o WHERE o.env_id = %s AND NOT EXISTS ("
+                    "  SELECT 1 FROM observation n WHERE n.env_id = %s"
+                    "  AND n.name_digest = o.name_digest AND n.deps_hash = o.deps_hash)"
+                    f" LIMIT {chunk})",
+                    (target, source, target),
+                ).rowcount
+                return max(newer, moved)
+
+            while self._write(step) >= chunk:
+                pass
+
+        def finish(conn):
+            for source in sources:
+                conn.execute(
+                    "INSERT INTO collection_snapshot (env_id, filename, context_hash, "
+                    "test_names, recorded_at) SELECT %s, filename, context_hash, "
+                    "test_names, recorded_at FROM collection_snapshot WHERE env_id = %s "
+                    "ON CONFLICT (env_id, file_digest, context_hash) DO UPDATE SET "
+                    "test_names = excluded.test_names, recorded_at = excluded.recorded_at "
+                    "WHERE excluded.recorded_at > collection_snapshot.recorded_at",
+                    (target, source),
+                )
+                conn.execute(
+                    "UPDATE environment SET system_packages = %s "
+                    "WHERE id = %s AND system_packages = ''",
+                    (f"(folded {source} into {target})", source),
+                )
+            conn.execute(
+                "UPDATE environment SET last_used_at = %s WHERE id = %s",
+                (dbmod.now(), target),
+            )
+
+        self._write(finish)
 
     def initiate_execution(  # pylint: disable=unused-argument
         self,
@@ -1313,7 +1416,7 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         execution_metadata=None,
         project="",
     ):
-        key = (project or "", environment_name, "", python_version or "")
+        key = (project or "", environment_name, "", dbmod.python_key(python_version))
         exec_id = packages_changed = None
         if self._writer is not None:
             try:
@@ -1783,6 +1886,7 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         retention_days=dbmod.DEFAULT_RETENTION_DAYS,
         max_versions=dbmod.DEFAULT_MAX_VERSIONS,
         aggressive=False,
+        memo_retention_days=dbmod.DEFAULT_MEMO_RETENTION_DAYS,
     ):
         timestamp = dbmod.now()
         cutoff = timestamp - retention_days * dbmod.DAY
@@ -1800,12 +1904,16 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
                 - (0 if aggressive else dbmod.SUPERSEDED_RETENTION_DAYS) * dbmod.DAY,
             ),
         )
-        stats["excess_versions"] = self._delete_chunked(
-            "SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY env_id, "
-            "name_digest, test_name ORDER BY greatest(last_seen_at, last_used_at) DESC, "
-            "id DESC) AS rn FROM observation) s WHERE rn > %s",
-            "observation",
-            (max_versions,),
+        stats["excess_versions"] = (
+            0
+            if max_versions is None
+            else self._delete_chunked(
+                "SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY env_id, "
+                "name_digest, test_name ORDER BY greatest(last_seen_at, last_used_at) "
+                "DESC, id DESC) AS rn FROM observation) s WHERE rn > %s",
+                "observation",
+                (max_versions,),
+            )
         )
         stats["orphan_fingerprints"] = self._delete_chunked(
             "SELECT id FROM dep_fp f WHERE NOT EXISTS "
@@ -1817,10 +1925,7 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
             result = {}
             result["memo_rows"] = conn.execute(
                 "DELETE FROM fp_match WHERE checked_at < %s",
-                (
-                    timestamp
-                    - (0 if aggressive else dbmod.MEMO_RETENTION_DAYS) * dbmod.DAY,
-                ),
+                (timestamp - (0 if aggressive else memo_retention_days) * dbmod.DAY,),
             ).rowcount
             result["snapshots"] = conn.execute(
                 "DELETE FROM collection_snapshot WHERE recorded_at < %s OR "
