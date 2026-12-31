@@ -33,7 +33,7 @@ from contextlib import contextmanager
 
 from testmon.process_code import checksums_to_blob
 
-DATA_VERSION = 1000
+DATA_VERSION = 1001
 SCHEMA_VERSION = (
     DATA_VERSION  # documentation alias; code reads DATA_VERSION (tests patch it)
 )
@@ -68,7 +68,11 @@ LAST_USED_GRANULARITY = DAY
 # version -> (migrate(connection), compat_version). Applied in order, each in an EXCLUSIVE
 # transaction. compat_version is the oldest client schema that can still use the result:
 # an additive migration keeps the previous value, a breaking one raises it to its version.
-MIGRATIONS = {}
+MIGRATIONS = {
+    # 1001 adds an index to PostgreSQL's fp_match (testmon.pg.MIGRATIONS); SQLite reads
+    # its memo by fp_match's primary key and needs none
+    1001: (lambda con: None, 1000),
+}
 
 _clock = time.time
 

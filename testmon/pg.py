@@ -61,8 +61,22 @@ WRITE_ATTEMPTS = 5
 SCHEMA = "testmon"
 APPLICATION = "testmon-fork"
 
+# fp_match by content: selection reads the memo of the current contents of the files, one
+# index range per file, answered from the index alone
+FP_MATCH_CONTENT_INDEX = (
+    f"CREATE INDEX IF NOT EXISTS fp_match_content ON {SCHEMA}.fp_match "
+    "(parser_key, fsha) INCLUDE (fp_id, valid)"
+)
+
+
+def _add_fp_match_content_index(conn):
+    """1001. It locks fp_match's writes while it builds; on a large database, build it
+    first with CREATE INDEX CONCURRENTLY under the same name, then migrate."""
+    conn.execute(FP_MATCH_CONTENT_INDEX)
+
+
 # version -> (migrate(connection), compat_version), as testmon.db.MIGRATIONS for SQLite
-MIGRATIONS = {}
+MIGRATIONS = {1001: (_add_fp_match_content_index, 1000)}
 
 _IDENTITY_OPTION = re.compile(r"(?:-c\s*|--)testmon\.identity=(\S+)")
 _RETRYABLE = ("40P01", "40001", "23503", "23505")
@@ -129,6 +143,7 @@ SCHEMA_STATEMENTS = (
         valid smallint NOT NULL,
         checked_at double precision NOT NULL,
         PRIMARY KEY (fp_id, fsha, parser_key))""",
+    FP_MATCH_CONTENT_INDEX,
     f"""CREATE TABLE {SCHEMA}.collection_snapshot (
         env_id bigint NOT NULL REFERENCES {SCHEMA}.environment(id) ON DELETE CASCADE,
         filename text NOT NULL,
@@ -509,19 +524,17 @@ class _PgSelectionReads(SelectionReads):
     def fingerprint_memo(self, fshas, pkey):
         if not fshas:
             return {}
-        ids, values = zip(*sorted(fshas.items()))
-        return {
-            row[0]: row[1]
-            for row in self._rows(
-                # a probe of fp_match's primary key (fp_id, fsha, parser_key) per
-                # fingerprint: dep_fp has no index on filename, and joining it on one
-                # hashed every row of both tables, spilling to temporary files
-                "SELECT m.fp_id, m.valid FROM unnest(%s::bigint[], %s::text[]) "
-                "AS c(fp_id, fsha) JOIN fp_match m "
-                "ON m.fp_id = c.fp_id AND m.fsha = c.fsha WHERE m.parser_key = %s",
-                (list(ids), list(values), pkey),
-            )
-        }
+        # one range of fp_match_content per current content, filtered to these
+        # fingerprints on the server; a row counts only at its own file's content (two
+        # files may share one). Never join dep_fp on filename, which has no index: that
+        # hashed every row of both tables, spilling to temporary files.
+        rows = self._rows(
+            "SELECT m.fp_id, m.fsha, m.valid FROM unnest(%s::text[]) AS c(fsha) "
+            "JOIN fp_match m ON m.parser_key = %s AND m.fsha = c.fsha "
+            "WHERE m.fp_id = ANY(%s::bigint[])",
+            (sorted(set(fshas.values())), pkey, sorted(fshas)),
+        )
+        return {fp_id: valid for fp_id, fsha, valid in rows if fshas.get(fp_id) == fsha}
 
     def observations(self, env_id):
         return self._rows(

@@ -180,9 +180,10 @@ class TestWritePath:
 
 
 class TestFingerprintMemo:
-    """The memo is read per fingerprint, by fp_match's primary key (fp_id, fsha,
-    parser_key): joining dep_fp on filename, which has no index, hashed every row of
-    both tables on a large PostgreSQL database and spilled to temporary files."""
+    """The memo is read through an index of fp_match, never by joining dep_fp on
+    filename, which has no index: that hashed every row of both tables on a large
+    PostgreSQL database and spilled to temporary files. SQLite probes fp_match's
+    primary key per fingerprint; PostgreSQL reads fp_match_content per content."""
 
     def recorded(self, database):
         first, second = dep("a.py", V1, [0]), dep("a.py", V1, [1])
@@ -207,7 +208,22 @@ class TestFingerprintMemo:
             assert reads.fingerprint_memo({ids[0]: fsha}, "another parser") == {}
             assert reads.fingerprint_memo({}, pkey) == {}
 
-    def test_memo_probes_fp_match_by_its_primary_key(self, database, backend):
+    def test_memo_counts_a_row_only_at_its_own_files_content(self, database):
+        a, b = dep("a.py", V1, [0]), dep("b.py", V2, [0])
+        database.record_observations(
+            database.env_id, [observation("ta", [a]), observation("tb", [b])]
+        )
+        with database.selection_reads() as reads:
+            ids = {row[1]: row[0] for row in reads.fingerprints(database.env_id)}
+            # b.py now holds a.py's recorded content, a.py another: a's memo row at that
+            # content is b's file's, never a's
+            memo = reads.fingerprint_memo(
+                {ids["a.py"]: "another content", ids["b.py"]: a.fsha},
+                dbmod.parser_key(),
+            )
+        assert memo == {}
+
+    def test_memo_reads_fp_match_by_an_index(self, database, backend):
         ids, fsha = self.recorded(database)
         with database.selection_reads() as reads:
             if backend == "postgres":
@@ -225,7 +241,13 @@ class TestFingerprintMemo:
                 plan = "\n".join(
                     row[0] for row in reads.conn.execute("EXPLAIN " + sql, params)
                 )
-                assert "fp_match_pkey" in plan, plan
+                # the planner picks the index by the table's size: fp_match_content on a
+                # large database, possibly the primary key on this tiny one
+                assert "Seq Scan" not in plan, plan
+                assert any(
+                    f"using {index} on fp_match" in plan
+                    for index in ("fp_match_content", "fp_match_pkey")
+                ), plan
             else:
                 seen = []
                 reads.con.set_trace_callback(seen.append)
@@ -493,10 +515,11 @@ class TestSchema:
         def add_column(con):
             con.execute("ALTER TABLE observation ADD COLUMN note TEXT")
 
-        monkeypatch.setattr(dbmod, "MIGRATIONS", {1001: (add_column, 1000)})
-        monkeypatch.setattr(dbmod, "DATA_VERSION", 1001)
+        base = dbmod.DATA_VERSION
+        monkeypatch.setattr(dbmod, "MIGRATIONS", {base + 1: (add_column, base)})
+        monkeypatch.setattr(dbmod, "DATA_VERSION", base + 1)
         with DB(path, shared=True, create=True) as database:
-            assert database.con.execute("PRAGMA user_version").fetchone()[0] == 1001
+            assert database.con.execute("PRAGMA user_version").fetchone()[0] == base + 1
             assert database.con.execute(
                 "SELECT test_name, note FROM observation"
             ).fetchall()[0][:] == (
@@ -504,17 +527,20 @@ class TestSchema:
                 None,
             )
         # an older client (pinned on another branch) keeps working
-        monkeypatch.setattr(dbmod, "DATA_VERSION", 1000)
+        monkeypatch.setattr(dbmod, "DATA_VERSION", base)
         with DB(path, shared=True, create=True) as database:
             assert database.all_test_executions(env_id)
 
     def test_breaking_migration_locks_out_older_clients(self, tmp_path, monkeypatch):
         path = str(tmp_path / "s" / "db.sqlite")
         DB(path, shared=True, create=True).close()
-        monkeypatch.setattr(dbmod, "MIGRATIONS", {1001: (lambda con: None, 1001)})
-        monkeypatch.setattr(dbmod, "DATA_VERSION", 1001)
+        base = dbmod.DATA_VERSION
+        monkeypatch.setattr(
+            dbmod, "MIGRATIONS", {base + 1: (lambda con: None, base + 1)}
+        )
+        monkeypatch.setattr(dbmod, "DATA_VERSION", base + 1)
         DB(path, shared=True, create=True).close()
-        monkeypatch.setattr(dbmod, "DATA_VERSION", 1000)
+        monkeypatch.setattr(dbmod, "DATA_VERSION", base)
         with pytest.raises(DbError) as excinfo:
             DB(path, shared=True, create=True)
         assert excinfo.value.reason_code == "incompatible_schema"
@@ -524,7 +550,7 @@ class TestSchema:
         private = str(tmp_path / ".testmondata")
         DB(shared, shared=True, create=True).close()
         DB(private).close()
-        monkeypatch.setattr(dbmod, "DATA_VERSION", 1002)
+        monkeypatch.setattr(dbmod, "DATA_VERSION", dbmod.DATA_VERSION + 2)
         with pytest.raises(DbError) as excinfo:
             DB(shared, shared=True, create=True)
         assert excinfo.value.reason_code == "incompatible_schema"
@@ -534,6 +560,7 @@ class TestSchema:
     def test_concurrent_migration_applies_once(self, tmp_path):
         path = str(tmp_path / "s" / "db.sqlite")
         DB(path, shared=True, create=True).close()
+        new = dbmod.DATA_VERSION + 1
         script = tmp_path / "migrate.py"
         script.write_text(
             textwrap.dedent(
@@ -543,10 +570,10 @@ class TestSchema:
                 def slow(con):
                     time.sleep(0.3)
                     con.execute("CREATE TABLE IF NOT EXISTS extra (x)")
-                db.MIGRATIONS = {{1001: (slow, 1000)}}
-                db.DATA_VERSION = 1001
+                db.MIGRATIONS = {{{new}: (slow, {new - 1})}}
+                db.DATA_VERSION = {new}
                 with db.DB({path!r}, shared=True) as database:  # exists
-                    assert database.con.execute("PRAGMA user_version").fetchone()[0] == 1001
+                    assert database.con.execute("PRAGMA user_version").fetchone()[0] == {new}
                 """
             )
         )

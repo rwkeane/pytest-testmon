@@ -1520,3 +1520,29 @@ def test_migrate_through_the_interface(pgdb):
     result = admin("--db", pgdb.locator, "--json", "migrate")
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"applied": []}
+
+
+def test_migration_1001_adds_the_content_index_and_keeps_older_clients(
+    pgdb, monkeypatch
+):
+    pgdb.sql("DROP INDEX fp_match_content")
+    pgdb.sql(
+        "UPDATE metadata SET value = '1000' "
+        "WHERE key IN ('schema_version', 'compat_version')"
+    )
+    with pgdb.open() as storage:
+        assert storage.migrate() == [1001]
+        assert storage.migrate() == []  # applied once
+    assert pgdb.sql(
+        "SELECT count(*) FROM pg_indexes WHERE schemaname = 'testmon' "
+        "AND indexname = 'fp_match_content'"
+    ) == [(1,)]
+    assert pgdb.sql(
+        "SELECT key, value::text FROM metadata "
+        "WHERE key IN ('schema_version', 'compat_version') ORDER BY key"
+    ) == [("compat_version", "1000"), ("schema_version", "1001")]
+    # additive: a client of schema 1000 still opens the database
+    monkeypatch.setattr(dbmod, "DATA_VERSION", 1000)
+    with pgdb.open() as storage:
+        env_id, _ = storage.fetch_or_create_environment("older-client", "3.12")
+        assert env_id
