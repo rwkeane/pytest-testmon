@@ -179,8 +179,14 @@ def compute_selection(  # pylint: disable=too-many-locals,too-many-statements
         for filename in filenames:
             module = source_tree.get_file(filename)
             current[filename] = module.fs_fsha if module else None
+        # keyed by fp_id, so that each lookup is a probe of fp_match's primary key
         memo = reads.fingerprint_memo(
-            {name: fsha for name, fsha in current.items() if fsha}, pkey
+            {
+                fp_id: current[filename]
+                for fp_id, filename, _ in fps
+                if current[filename]
+            },
+            pkey,
         )
         valid_fp_ids = []
         invalid_cause = {}

@@ -332,7 +332,7 @@ SCHEMA_STATEMENTS = (
 TEMP_STATEMENTS = (
     "CREATE TEMP TABLE IF NOT EXISTS tmp_fp "
     "(filename TEXT, checksums BLOB, PRIMARY KEY (filename, checksums))",
-    "CREATE TEMP TABLE IF NOT EXISTS cur_file (filename TEXT PRIMARY KEY, fsha TEXT)",
+    "CREATE TEMP TABLE IF NOT EXISTS cur_fp (fp_id INTEGER PRIMARY KEY, fsha TEXT)",
     "CREATE TEMP TABLE IF NOT EXISTS valid_fp (id INTEGER PRIMARY KEY)",
     "CREATE TEMP TABLE IF NOT EXISTS obs_ids (id INTEGER PRIMARY KEY)",
     "CREATE TEMP TABLE IF NOT EXISTS snap_keys "
@@ -489,7 +489,7 @@ class SelectionReads(abc.ABC):
 
     @abc.abstractmethod
     def fingerprint_memo(self, fshas, pkey):
-        """{fp_id: valid} recorded for each filename at its content fshas[filename]."""
+        """{fp_id: valid} recorded for each fingerprint at its file's content fshas[fp_id]."""
 
     @abc.abstractmethod
     def observations(self, env_id):
@@ -704,15 +704,17 @@ class _SqliteSelectionReads(SelectionReads):
         ).fetchall()
 
     def fingerprint_memo(self, fshas, pkey):
-        self.con.execute("DELETE FROM temp.cur_file")
+        self.con.execute("DELETE FROM temp.cur_fp")
         self.con.executemany(
-            "INSERT INTO temp.cur_file (filename, fsha) VALUES (?, ?)", fshas.items()
+            "INSERT INTO temp.cur_fp (fp_id, fsha) VALUES (?, ?)", fshas.items()
         )
         return {
             row[0]: row[1]
             for row in self.con.execute(
-                "SELECT m.fp_id, m.valid FROM fp_match m JOIN dep_fp f ON f.id = m.fp_id "
-                "JOIN temp.cur_file c ON c.filename = f.filename AND c.fsha = m.fsha "
+                # CROSS JOIN keeps this order in SQLite: one probe of fp_match's
+                # primary key per fingerprint, never a scan of fp_match
+                "SELECT m.fp_id, m.valid FROM temp.cur_fp c CROSS JOIN fp_match m "
+                "ON m.fp_id = c.fp_id AND m.fsha = c.fsha "
                 "WHERE m.parser_key = ?",
                 (pkey,),
             )

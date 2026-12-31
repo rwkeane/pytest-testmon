@@ -179,6 +179,70 @@ class TestWritePath:
         )
 
 
+class TestFingerprintMemo:
+    """The memo is read per fingerprint, by fp_match's primary key (fp_id, fsha,
+    parser_key): joining dep_fp on filename, which has no index, hashed every row of
+    both tables on a large PostgreSQL database and spilled to temporary files."""
+
+    def recorded(self, database):
+        first, second = dep("a.py", V1, [0]), dep("a.py", V1, [1])
+        database.record_observations(
+            database.env_id,
+            [observation("t1", [first]), observation("t2", [second])],
+        )
+        with database.selection_reads() as reads:
+            ids = sorted(row[0] for row in reads.fingerprints(database.env_id))
+        assert len(ids) == 2
+        return ids, first.fsha
+
+    def test_memo_is_keyed_by_fingerprint_at_its_files_content(self, database):
+        ids, fsha = self.recorded(database)
+        pkey = dbmod.parser_key()
+        with database.selection_reads() as reads:
+            assert reads.fingerprint_memo({fp_id: fsha for fp_id in ids}, pkey) == {
+                fp_id: 1 for fp_id in ids
+            }
+            assert reads.fingerprint_memo({ids[0]: fsha}, pkey) == {ids[0]: 1}
+            assert reads.fingerprint_memo({ids[0]: "another content"}, pkey) == {}
+            assert reads.fingerprint_memo({ids[0]: fsha}, "another parser") == {}
+            assert reads.fingerprint_memo({}, pkey) == {}
+
+    def test_memo_probes_fp_match_by_its_primary_key(self, database, backend):
+        ids, fsha = self.recorded(database)
+        with database.selection_reads() as reads:
+            if backend == "postgres":
+                seen = []
+                original = reads._rows  # pylint: disable=protected-access
+
+                def rows(sql, params):
+                    seen.append((sql, params))
+                    return original(sql, params)
+
+                reads._rows = rows  # pylint: disable=protected-access
+                reads.fingerprint_memo({ids[0]: fsha}, dbmod.parser_key())
+                ((sql, params),) = seen
+                reads.conn.execute("SET LOCAL enable_seqscan = off")
+                plan = "\n".join(
+                    row[0] for row in reads.conn.execute("EXPLAIN " + sql, params)
+                )
+                assert "fp_match_pkey" in plan, plan
+            else:
+                seen = []
+                reads.con.set_trace_callback(seen.append)
+                try:
+                    reads.fingerprint_memo({ids[0]: fsha}, dbmod.parser_key())
+                finally:
+                    reads.con.set_trace_callback(None)
+                (sql,) = [s for s in seen if s.lstrip().upper().startswith("SELECT")]
+                plan = "\n".join(
+                    row[3] for row in reads.con.execute("EXPLAIN QUERY PLAN " + sql)
+                )
+                assert "SCAN m" not in plan and "SEARCH m USING PRIMARY KEY" in plan, (
+                    plan
+                )
+            assert "dep_fp" not in sql and "dep_fp" not in plan, plan
+
+
 class TestConnection:
     @pytest.mark.sqlite_only(reason="the connection's PRAGMA settings")
     def test_pragmas(self, database):

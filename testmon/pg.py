@@ -509,14 +509,17 @@ class _PgSelectionReads(SelectionReads):
     def fingerprint_memo(self, fshas, pkey):
         if not fshas:
             return {}
-        names, values = zip(*sorted(fshas.items()))
+        ids, values = zip(*sorted(fshas.items()))
         return {
             row[0]: row[1]
             for row in self._rows(
-                "SELECT m.fp_id, m.valid FROM fp_match m JOIN dep_fp f ON f.id = m.fp_id "
-                "JOIN unnest(%s::text[], %s::text[]) AS c(filename, fsha) "
-                "ON c.filename = f.filename AND c.fsha = m.fsha WHERE m.parser_key = %s",
-                (list(names), list(values), pkey),
+                # a probe of fp_match's primary key (fp_id, fsha, parser_key) per
+                # fingerprint: dep_fp has no index on filename, and joining it on one
+                # hashed every row of both tables, spilling to temporary files
+                "SELECT m.fp_id, m.valid FROM unnest(%s::bigint[], %s::text[]) "
+                "AS c(fp_id, fsha) JOIN fp_match m "
+                "ON m.fp_id = c.fp_id AND m.fsha = c.fsha WHERE m.parser_key = %s",
+                (list(ids), list(values), pkey),
             )
         }
 
