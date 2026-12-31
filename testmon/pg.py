@@ -1323,11 +1323,14 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
                     ).fetchall()
                 )
                 target = max(sources, key=lambda env: (counts.get(env, 0), env))
+                rest = [env for env in sources if env != target]
+                # its use is recorded now, or once the others are folded into it
                 conn.execute(
-                    "UPDATE environment SET python_version = %s WHERE id = %s",
-                    (key[3], target),
+                    "UPDATE environment SET python_version = %s, last_used_at = "
+                    "CASE WHEN %s THEN last_used_at ELSE %s END WHERE id = %s",
+                    (key[3], bool(rest), timestamp, target),
                 )
-                return target, False, [env for env in sources if env != target]
+                return target, False, rest
             other = conn.execute(
                 "SELECT 1 FROM environment WHERE project = %s AND name = %s LIMIT 1",
                 key[:2],

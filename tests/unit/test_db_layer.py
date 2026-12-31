@@ -818,6 +818,21 @@ class TestEnvironments:
             late: f"(folded {late} into {env})",
         }
 
+    def test_a_lone_patch_release_becomes_the_environment_and_is_used(
+        self, database, clock
+    ):
+        old = self.old_client_environment(database, "3.12.12")
+        database.record_observations(old, [observation("t", [dep("a.py", V1, [0])])])
+        clock.advance(5)
+        assert database.fetch_or_create_environment("e", "3.12") == (old, False)
+        row = database.con.execute(
+            "SELECT system_packages, python_version, last_used_at FROM environment "
+            "WHERE id = ?",
+            (old,),
+        ).fetchone()
+        assert tuple(row) == ("", "3.12", dbmod.now())
+        assert set(database.all_test_executions(old)) == {"t"}
+
     def test_other_minor_versions_and_names_are_not_folded(self, database):
         others = [
             self.old_client_environment(database, "3.13.0"),
