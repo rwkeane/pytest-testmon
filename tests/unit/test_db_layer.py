@@ -824,6 +824,39 @@ class TestEnvironments:
             late: f"(folded {late} into {env})",
         }
 
+    def last_used(self, database, env):
+        return database.con.execute(
+            "SELECT last_used_at FROM environment WHERE id = ?", (env,)
+        ).fetchone()[0]
+
+    def test_only_the_patch_releases_left_unused_are_folded(self, database, clock):
+        env, _ = database.fetch_or_create_environment("e", "3.12")
+        idle = self.old_client_environment(database, "3.12.0")
+        database.record_observations(idle, [observation("i", [dep("a.py", V1, [0])])])
+        clock.advance(2.5)
+        used = self.old_client_environment(database, "3.12.12")  # an older client runs
+        database.record_observations(used, [observation("u", [dep("a.py", V1, [0])])])
+        assert database.fetch_or_create_environment("e", "3.12") == (env, False)
+        assert set(database.all_test_executions(env)) == {"i"}
+        assert set(database.all_test_executions(used)) == {"u"}
+        assert self.environments(database) == {
+            env: "",
+            idle: f"(folded {idle} into {env})",
+            used: "",
+        }
+        assert self.last_used(database, env) == dbmod.now()
+
+    def test_its_use_is_recorded_when_no_patch_release_is_left_unused(
+        self, database, clock
+    ):
+        env, _ = database.fetch_or_create_environment("e", "3.12")
+        clock.advance(1.5)
+        used = self.old_client_environment(database, "3.12.12")
+        database.record_observations(used, [observation("u", [dep("a.py", V1, [0])])])
+        assert database.fetch_or_create_environment("e", "3.12") == (env, False)
+        assert self.last_used(database, env) == dbmod.now()
+        assert set(database.all_test_executions(used)) == {"u"}
+
     def test_a_lone_patch_release_becomes_the_environment_and_is_used(
         self, database, clock
     ):
