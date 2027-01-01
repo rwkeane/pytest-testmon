@@ -66,6 +66,10 @@ SESSION_RETENTION_DAYS = 30
 SNAPSHOTS_PER_FILE = 8
 GC_CHUNK = 5000
 LAST_USED_GRANULARITY = DAY
+# An older client's patch-release environment is folded into an existing one only once
+# unused this long (its last use is recorded at most daily), so that the older client
+# keeps its records while it runs.
+FOLD_IDLE = 2 * LAST_USED_GRANULARITY
 
 # version -> (migrate(connection), compat_version). Applied in order, each in an EXCLUSIVE
 # transaction. compat_version is the oldest client schema that can still use the result:
@@ -1172,7 +1176,9 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
         Older clients kept each patch release apart ("3.12.0", "3.12.12"). The first run
         of an environment, and its first run each day after, folds them into it
         (_fold_environments): with no environment of its own yet, the one of them holding
-        the most observations becomes it.
+        the most observations becomes it; once it has one, those an older client has left
+        unused for FOLD_IDLE (two days) join it, so that the older client keeps its records
+        while it runs.
 
         A database written while packages were part of the identity holds environments
         keyed by their packages. The first run of an environment that has neither its own
@@ -1191,22 +1197,22 @@ class DB(Storage):  # pylint: disable=too-many-public-methods
 
         def body(con):
             timestamp = now()
-            sources = []
+            found = []
             if prefix:
-                sources = [
-                    found[0]
-                    for found in con.execute(
-                        "SELECT id FROM environment WHERE project = ? AND name = ? "
-                        "AND system_packages = '' AND substr(python_version, 1, ?) = ? "
-                        "ORDER BY id",
-                        (key[0], key[1], len(prefix), prefix),
-                    )
-                ]
+                found = con.execute(
+                    "SELECT id, last_used_at FROM environment WHERE project = ? "
+                    "AND name = ? AND system_packages = '' "
+                    "AND substr(python_version, 1, ?) = ? ORDER BY id",
+                    (key[0], key[1], len(prefix), prefix),
+                ).fetchall()
+            sources = [env for env, _ in found]
             row = con.execute(
                 "SELECT id FROM environment WHERE project = ? AND name = ? "
                 "AND system_packages = ? AND python_version = ?",
                 key,
             ).fetchone()
+            if row is not None:  # one an older client still uses is left to it
+                sources = [env for env, used in found if used < timestamp - FOLD_IDLE]
             if row is None and sources:  # the patch release holding the most becomes it
                 counts = dict(
                     con.execute(

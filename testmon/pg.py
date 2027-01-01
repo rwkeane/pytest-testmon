@@ -1285,7 +1285,9 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
         Older clients kept each patch release apart ("3.12.0", "3.12.12"). The first run
         of an environment, and its first run each day after, folds them into it
         (_fold_environments): with no environment of its own yet, the one of them holding
-        the most observations becomes it, a change of its key alone."""
+        the most observations becomes it, a change of its key alone; once it has one, those
+        an older client has left unused for dbmod.FOLD_IDLE (two days) join it, so that the
+        older client keeps its records while it runs."""
         key = (project or "", environment_name, "", dbmod.python_key(python_version))
         prefix = dbmod.patch_release_prefix(key[3])
         row = self._environment_row(key)
@@ -1294,18 +1296,16 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
 
         def body(conn):
             timestamp = dbmod.now()
-            sources = []
+            found = []
             if prefix:
                 # locked first: a concurrent first run waits here, then finds what this made
-                sources = [
-                    found[0]
-                    for found in conn.execute(
-                        "SELECT id FROM environment WHERE project = %s AND name = %s "
-                        "AND system_packages = '' AND substr(python_version, 1, %s) = %s "
-                        "ORDER BY id FOR UPDATE",
-                        (key[0], key[1], len(prefix), prefix),
-                    ).fetchall()
-                ]
+                found = conn.execute(
+                    "SELECT id, last_used_at FROM environment WHERE project = %s "
+                    "AND name = %s AND system_packages = '' "
+                    "AND substr(python_version, 1, %s) = %s ORDER BY id FOR UPDATE",
+                    (key[0], key[1], len(prefix), prefix),
+                ).fetchall()
+            sources = [env for env, _ in found]
             if sources:
                 own = conn.execute(
                     "SELECT id FROM environment WHERE "
@@ -1313,8 +1313,12 @@ class PgStorage(Storage):  # pylint: disable=too-many-public-methods,too-many-in
                     "AND name = %s AND system_packages = %s AND python_version = %s",
                     key + key,
                 ).fetchone()
-                if own is not None:
-                    return own[0], False, sources
+                idle = [
+                    env for env, used in found if used < timestamp - dbmod.FOLD_IDLE
+                ]
+                if own is not None and idle:
+                    return own[0], False, idle
+            if sources and own is None:
                 counts = dict(
                     conn.execute(
                         "SELECT env_id, count(*) FROM observation "

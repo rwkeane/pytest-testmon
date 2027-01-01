@@ -127,7 +127,9 @@ says that the Python version changed (the report's `environment.packages_changed
 Older clients kept each patch release apart (`3.12.0`, `3.12.12`). The first run of an
 environment, and its first run each day after (one that finds it unused for a day), folds
 those environments into it: with no environment of its own yet, the one of them holding the
-most observations becomes it. Every observation of the others that it lacks joins it; where
+most observations becomes it; once it has one, only those an older client has left unused
+for two days (`FOLD_IDLE`) are folded, so that an older client still running keeps its
+records. Every observation of the others that it lacks joins it; where
 both hold one of a test with the same dependencies, it keeps the newer outcome (by
 `last_seen_at`), as recording the test again would. Their collection snapshots join it too.
 Each folded environment is renamed `(folded <id> into <id>)` in its `system_packages`, out

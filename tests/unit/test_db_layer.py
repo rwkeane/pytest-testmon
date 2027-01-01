@@ -803,14 +803,20 @@ class TestEnvironments:
         )
         assert self.environments(database)[small] == f"(folded {small} into {large})"
 
-    def test_a_patch_release_made_later_is_folded_after_a_day(self, database, clock):
+    def test_a_patch_release_made_later_is_folded_once_left_unused(
+        self, database, clock
+    ):
         env, _ = database.fetch_or_create_environment("e", "3.12")
         database.record_observations(env, [observation("t", [dep("a.py", V1, [0])])])
         late = self.old_client_environment(database, "3.12.12")  # an older client's
         database.record_observations(late, [observation("u", [dep("a.py", V1, [0])])])
         assert database.fetch_or_create_environment("e", "3.12") == (env, False)
         assert set(database.all_test_executions(env)) == {"t"}  # used within a day
-        clock.advance(1.5)
+        clock.advance(1.5)  # the older client may still run: it keeps its records
+        assert database.fetch_or_create_environment("e", "3.12") == (env, False)
+        assert set(database.all_test_executions(env)) == {"t"}
+        assert set(database.all_test_executions(late)) == {"u"}
+        clock.advance(1.1)  # unused for two days
         assert database.fetch_or_create_environment("e", "3.12") == (env, False)
         assert set(database.all_test_executions(env)) == {"t", "u"}
         assert self.environments(database) == {
