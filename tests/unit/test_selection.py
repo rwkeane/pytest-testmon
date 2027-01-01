@@ -255,6 +255,53 @@ class TestFileLevel:
         assert select(database, files, use_snapshots=False).ignorable_files == {}
 
 
+class TestPatchReleaseFold:
+    def test_the_first_selection_after_it_deselects_what_each_deselected(
+        self, database
+    ):
+        def old_client_environment(python):  # one that kept patch releases apart
+            timestamp = dbmod.now()
+            return database.con.execute(
+                "INSERT INTO environment (project, name, system_packages, "
+                "python_version, created_at, last_used_at) "
+                "VALUES ('', 'e', '', ?, ?, ?) RETURNING id",
+                (python, timestamp, timestamp),
+            ).fetchone()[0]
+
+        first = old_client_environment("3.12.0")
+        second = old_client_environment("3.12.12")
+        database.record_observations(
+            first,
+            [
+                observation("only_first", [dep("a.py", V1, [0])]),
+                observation("both", [dep("a.py", V1, [0])]),
+                observation("changed", [dep("b.py", V1, [0])]),
+            ],
+        )
+        database.record_observations(
+            second,
+            [
+                observation("only_second", [dep("a.py", V1, [1])]),
+                observation("both", [dep("a.py", V1, [0])]),
+                observation("also_second", [dep("b.py", V1, [1])]),
+            ],
+        )
+        files = {"a.py": V1, "b.py": V3}  # b.py's g0 changed
+        before = {
+            env: compute_selection(database, env, tree(files)).deselectable
+            for env in (first, second)
+        }
+        assert before == {
+            first: {"only_first", "both"},
+            second: {"only_second", "both", "also_second"},
+        }
+        env, _ = database.fetch_or_create_environment("e", "3.12")
+        assert env == second
+        after = compute_selection(database, env, tree(files))
+        assert after.deselectable == before[first] | before[second]
+        assert set(after.decisions) == after.deselectable | {"changed"}
+
+
 # ------------------------------------------------------------------------------------------
 # Property test: the SQL engine agrees with a naive implementation of the correctness rule.
 # ------------------------------------------------------------------------------------------

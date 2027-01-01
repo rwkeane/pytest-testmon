@@ -264,6 +264,9 @@ def gc_policy(config):
         ),
         "retention_days": settings.get("retention_days", db.DEFAULT_RETENTION_DAYS),
         "max_versions": settings.get("max_versions", db.DEFAULT_MAX_VERSIONS),
+        "memo_retention_days": settings.get(
+            "memo_retention_days", db.DEFAULT_MEMO_RETENTION_DAYS
+        ),
     }
 
 

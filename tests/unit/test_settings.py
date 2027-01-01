@@ -1,6 +1,7 @@
 """Settings from the rootdir conftest (pytest_testmon_settings) and ini options."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -69,6 +70,29 @@ class TestBuildSettings:
     def test_invalid(self, values, message):
         with pytest.raises(ValueError, match=message):
             build_settings(values, None)
+
+    def test_the_gc_policy_takes_the_retention_settings(self):
+        from testmon.pytest_testmon import gc_policy  # pylint: disable=import-outside-toplevel
+
+        def policy(values):
+            return gc_policy(
+                SimpleNamespace(testmon_settings=build_settings(values, None))
+            )
+
+        assert policy({}) == {
+            "interval_hours": 6,
+            "retention_days": 14,
+            "max_versions": None,
+            "memo_retention_days": 7,
+        }
+        assert policy(
+            {"retention_days": 3, "max_versions": 5, "memo_retention_days": "2"}
+        ) == {
+            "interval_hours": 6,
+            "retention_days": 3.0,
+            "max_versions": 5,
+            "memo_retention_days": 2.0,
+        }
 
     def test_every_setting_has_an_ini_option(self):
         from testmon.config import INI_OPTIONS  # pylint: disable=import-outside-toplevel
